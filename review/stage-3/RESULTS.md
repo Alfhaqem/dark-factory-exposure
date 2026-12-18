@@ -50,3 +50,42 @@ Six of 53 plan requests were over 0.5 s, and the run stopped on the one over 1 s
 ## Notes
 
 - Stage-4 material was not read.
+
+---
+
+## Revision 55b8142 (F11 fix): REJECT (rule 4 violated under the work budget)
+
+Checks that pass on 55b8142:
+
+| Check | Result |
+|---|---|
+| Clean image build | builds |
+| Stage-3 acceptance suite | 41 of 41 |
+| Stage-1 regression (stage-3 shapes) | 67 pass, 1 skipped |
+| Stage-2 API suite | 96 of 96 |
+| Shipped harness, `--stage 3` (`checks3/exp-s3-reviewer-run2`) | stage 3 pass; "claimed stage: 3" |
+| Isolated harness, `--stage 3 --mode isolated` (`checks3/exp-s3-reviewer-isolated2`) | stage 3 pass; "claimed stage: 3" |
+
+Timing and the cap check: all six world_3 quarters (default and largest, standard, shared and staggered, seed 1) stop with the simulator's rule-4 check, which raises a `WorldError` when a plan leaves slots unused while an exact search finds a set of upgrades that would close an open exposure:
+
+| Size | Profile | Stopped at | Message |
+|---|---|---|---|
+| default | standard | day 22 | 14 of 18 slots used while `d001 heron lib015 4.0` would close ADV-0001 |
+| default | shared | day 24 | 6 of 18 slots used while `d006 plain lib021 1.3.2` would close ADV-0002 |
+| default | staggered | day 21 | 17 of 18 slots used while `d001 heron lib015 5.0` would close ADV-0051 |
+| largest | standard | day 21 | 17 of 18 slots used while `d005 wren lib010 2.0.0` would close ADV-0050 |
+| largest | shared | day 21 | 17 of 18 slots used while `d002 plain lib001 2.0.0` would close ADV-0008 |
+| largest | staggered | day 21 | 8 of 18 slots used while `d002 heron lib007 3.2rc1` would close ADV-0005 |
+
+The violating set in each case is one upgrade, so the budget cut a closing set that is cheap to find. The cause is inferred from the pattern: the plan stopped with slots unused. I did not instrument the service to confirm that the budget ran out.
+
+Plan timing before each stop (`POST /plans`, the same runs, recorded per request):
+
+| Quarter | Plans before stop | Max | Mean |
+|---|---|---|---|
+| default standard | 23 | 0.113 s | 0.048 s |
+| largest standard | 22 | 0.132 s | 0.044 s |
+| largest shared | 22 | 0.134 s | 0.047 s |
+| largest staggered | 22 | 0.151 s | 0.048 s |
+
+These cover days 0 to 22 only. No full quarter completed, so no loss figure exists yet, and the per-kind table for the other requests is not available.
