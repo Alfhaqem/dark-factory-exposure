@@ -553,7 +553,7 @@ def test_R32_foreign_document_is_422_and_changes_nothing():
 @pytest.mark.skipif(not RESTART_CMD, reason="set RESTART_CMD to kill and restart the container")
 def test_R10_state_and_keys_survive_kill():
     libz_setup(0)
-    post(OPS, "/plans", {"day": 0, "slots": 1})
+    post(OPS, "/plans", {"day": 2, "slots": 1})
     k = "survive-1"
     first = post(FEED, "/advisories/A1/exploited", {"day": 2}, key=k)
     before = {"s": get(OPS, "/summary").json(), "e": exposures()}
