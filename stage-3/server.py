@@ -41,7 +41,7 @@ DIGITS = "0123456789"
 BAD = object()  # marks a request body that is not valid JSON
 PAD_ITEMS = 140  # run lists are padded to this length so that tuple order is run order
 PLAN_MAX_ADD = 4          # upgrades one set search may add to a deployment (RUN.md)
-PLAN_WORK = 10000         # rule-3 checks and search steps one plan may take (RUN.md)
+PLAN_SET_WORK = 10000     # rule-3 checks and search nodes the set search may make (RUN.md)
 
 
 class ApiError(Exception):
@@ -493,17 +493,16 @@ def via_map(st, dep):
 class Planner:
     """Builds one plan under rules 3 and 4 of section 1, as amended by stage 3.
 
-    Walk (section 14 as amended): for each open exposure in list order, add the oldest
-    released, unyanked version of its package that is newer than the running one, lies
-    outside the advisory's ranges, and that rule 3 allows; passed-over exposures continue
-    to the end of the list; after an addition, walk again.
+    Singles (exact, never budgeted): an upgrade that rule 3 allows together with the
+    plan's upgrades of its deployment, and that closes an open exposure. The section 14
+    walk takes, for the first open exposure in list order that has one, the oldest such
+    version. Each deployment keeps its first such candidate; only the deployment that
+    gained an upgrade is recomputed. Rule 4 needs no search while a single exists.
 
-    When a walk adds nothing, the first exposure (in list order) that some set of upgrades
-    of its deployment, allowed by rule 3 together, would close gets the set with the
-    fewest upgrades. The set search is bounded by PLAN_MAX_ADD upgrades per set, and the
-    whole plan by PLAN_WORK units of work (rule-3 checks and search steps, see RUN.md).
-    When the work runs out, the plan keeps the upgrades it has; each is still checked
-    against rule 3 before it is added.
+    Sets (budgeted, PLAN_SET_WORK): when no single exists and slots remain, the first
+    exposure in list order that some set of 2 to PLAN_MAX_ADD upgrades of its deployment
+    would close gets the set with the fewest upgrades. That search is breadth-first and
+    examines each upgrade set once. If its budget runs out, the plan keeps what it has.
 
     Rule 3 for one deployment (room decision F4): after its upgrades are applied together,
     (a) every requirement of an upgraded package holds, and (b) every requirement that any
@@ -515,11 +514,11 @@ class Planner:
         self.st = st
         self.day = day
         self.slots = slots
-        self.work = PLAN_WORK
-        self.exhausted = False
+        self.set_work = PLAN_SET_WORK
         self.upgrades = {}     # deployment id -> {package key: version key}
         self.order = []        # (deployment id, package key, version key), in order added
         self.slots_used = set()
+        self.dep_exps = {}     # deployment id -> [(rank, advisory record)] in list order
         self._cands = {}
 
     def newer(self, pk, key):
@@ -564,54 +563,79 @@ class Planner:
             return []
         return [(pk, v) for v in self.newer(pk, run[pk][1])]
 
-    def charge(self):
-        """Spends one unit of the plan's work budget. False once the budget is spent;
-        the plan then keeps the upgrades it already has."""
-        self.work -= 1
-        if self.work <= 0:
-            self.exhausted = True
-        return not self.exhausted
-
     def fits(self, dep_id, adds):
         ids = set(self.slots_used)
         for pk, key in adds:
             ids.add(slot_of(dep_id, pk, key))
         return len(ids) <= self.slots
 
-    def search(self, dep_id, upg, adds, remaining):
-        if not self.charge():
-            return None
-        viol = self.violation(dep_id, upg)
-        if viol is None:
-            return adds
-        if remaining == 0:
-            return None
-        for pk, key in self.fixes(dep_id, upg, viol):
-            more = adds + [(pk, key)]
-            if not self.fits(dep_id, more):
-                continue
-            nxt = dict(upg)
-            nxt[pk] = key
-            found = self.search(dep_id, nxt, more, remaining - 1)
-            if found is not None or self.exhausted:
-                return found
-        return None
+    def set_charge(self):
+        if self.set_work <= 0:
+            return False
+        self.set_work -= 1
+        return True
 
-    def close_set(self, dep_id, rec):
-        """The fewest-upgrade set of upgrades of one deployment, allowed by rule 3 together
-        with the plan, that closes the exposure rec on that deployment, or None."""
+    def best_single(self, dep_id):
+        """(rank, deployment, package key, version key) of the first single on this
+        deployment in list order, or None. Exact: not budgeted."""
         upg = self.upgrades.get(dep_id, {})
-        pk = rec["pk"]
-        here = self.running(dep_id, pk)
-        for size in range(1, PLAN_MAX_ADD + 1):
-            for key in self.newer(pk, here):
+        for rank, rec in self.dep_exps.get(dep_id, []):
+            pk = rec["pk"]
+            if pk in upg:
+                continue
+            for key in self.newer(pk, self.running(dep_id, pk)):
                 if inside(rec, key) or not self.fits(dep_id, [(pk, key)]):
                     continue
                 nxt = dict(upg)
                 nxt[pk] = key
-                found = self.search(dep_id, nxt, [(pk, key)], size - 1)
-                if found is not None or self.exhausted:
-                    return found
+                if self.violation(dep_id, nxt) is None:
+                    return (rank, dep_id, pk, key)
+        return None
+
+    def close_set(self, dep_id, rec):
+        """The fewest-upgrade set (2 or more upgrades, since singles are already taken)
+        of one deployment, allowed by rule 3 together with the plan, that closes the
+        exposure rec, or None. Breadth-first; each upgrade set is examined once."""
+        upg = self.upgrades.get(dep_id, {})
+        pk = rec["pk"]
+        here = self.running(dep_id, pk)
+        seen = set()
+        frontier = []
+        for key in self.newer(pk, here):
+            if inside(rec, key) or not self.fits(dep_id, [(pk, key)]):
+                continue
+            nxt = dict(upg)
+            nxt[pk] = key
+            sig = frozenset(nxt.items())
+            if sig not in seen:
+                seen.add(sig)
+                frontier.append((nxt, [(pk, key)]))
+        for level in range(1, PLAN_MAX_ADD + 1):
+            children = []
+            for cur, adds in frontier:
+                if not self.set_charge():
+                    return None
+                viol = self.violation(dep_id, cur)
+                if viol is None and level > 1:
+                    return adds
+                if viol is None or level == PLAN_MAX_ADD:
+                    continue
+                for q, v in self.fixes(dep_id, cur, viol):
+                    more = adds + [(q, v)]
+                    if not self.fits(dep_id, more):
+                        continue
+                    child = dict(cur)
+                    child[q] = v
+                    sig = frozenset(child.items())
+                    if sig in seen:
+                        continue
+                    if not self.set_charge():
+                        return None
+                    seen.add(sig)
+                    children.append((child, more))
+            frontier = children
+            if not frontier:
+                break
         return None
 
     def add(self, dep_id, adds):
@@ -620,39 +644,6 @@ class Planner:
             upg[pk] = key
             self.order.append((dep_id, pk, key))
             self.slots_used.add(slot_of(dep_id, pk, key))
-
-    def walk_once(self, todo):
-        for dep_id, rec in todo:
-            pk = rec["pk"]
-            upg = self.upgrades.get(dep_id, {})
-            if pk in upg:
-                continue
-            here = self.running(dep_id, pk)
-            for key in self.newer(pk, here):
-                if inside(rec, key):
-                    continue
-                nxt = dict(upg)
-                nxt[pk] = key
-                if not self.charge():
-                    return False
-                if self.fits(dep_id, [(pk, key)]) and self.violation(dep_id, nxt) is None:
-                    self.add(dep_id, [(pk, key)])
-                    return True
-        return False
-
-    def close_once(self, todo):
-        if self.exhausted:
-            return False
-        for dep_id, rec in todo:
-            if rec["pk"] in self.upgrades.get(dep_id, {}):
-                continue
-            found = self.close_set(dep_id, rec)
-            if found:
-                self.add(dep_id, found)
-                return True
-            if self.exhausted:
-                return False
-        return False
 
     def run(self):
         ranked = []
@@ -664,9 +655,37 @@ class Planner:
                 rec = self.st.advisories[adv_id]
                 ranked.append((-weight(dep, rec, exposure, self.day), dep_id, adv_id))
         ranked.sort()
-        todo = [(dep_id, self.st.advisories[adv_id]) for _w, dep_id, adv_id in ranked]
-        while self.walk_once(todo) or self.close_once(todo):
-            pass
+        todo = []
+        for rank, (_w, dep_id, adv_id) in enumerate(ranked):
+            rec = self.st.advisories[adv_id]
+            todo.append((rank, dep_id, rec))
+            self.dep_exps.setdefault(dep_id, []).append((rank, rec))
+        bests = {dep_id: self.best_single(dep_id) for dep_id in self.dep_exps}
+        while True:
+            live = [b for b in bests.values() if b is not None]
+            if live:
+                _rank, dep_id, pk, key = min(live)
+                if not self.fits(dep_id, [(pk, key)]):
+                    # Slots only fill up, so this candidate never fits again.
+                    bests[dep_id] = self.best_single(dep_id)
+                    continue
+                self.add(dep_id, [(pk, key)])
+                bests[dep_id] = self.best_single(dep_id)
+                continue
+            found = None
+            for _rank, dep_id, rec in todo:
+                if rec["pk"] in self.upgrades.get(dep_id, {}):
+                    continue
+                adds = self.close_set(dep_id, rec)
+                if adds:
+                    found = (dep_id, adds)
+                    break
+                if self.set_work <= 0:
+                    break
+            if found is None:
+                break
+            self.add(found[0], found[1])
+            bests[found[0]] = self.best_single(found[0])
 
 
 def compute_plan(st, day, slots):

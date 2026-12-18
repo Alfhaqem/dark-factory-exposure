@@ -57,17 +57,16 @@ such an import `as_of` below the highest day the document records is 422.
 
 ### Set-search bound
 
-The set search in a plan is bounded, as room decision F5 requires:
+Plans follow rules 3 and 4 as follows:
 
-- at most 4 upgrades are added to one deployment by one set (`PLAN_MAX_ADD`);
-- at most 10,000 work units are spent per plan request (`PLAN_WORK`). One unit is
-  one rule-3 check of a candidate upgrade or one set-search step. The budget counts
-  work rather than time, so a plan is the same on every replay.
+- Single-upgrade closures are checked exactly on every plan. An upgrade that rule 3
+  allows and that closes an open exposure is always added before any set search runs.
+  No budget applies to them.
+- Multi-upgrade sets (2 to 4 upgrades of one deployment, `PLAN_MAX_ADD`) are searched
+  only when no single closure exists and slots remain. The search may make at most
+  10,000 rule-3 checks and search steps per plan (`PLAN_SET_WORK`).
 
-When either bound is hit, the plan keeps the upgrades it has already chosen. Those
-upgrades still satisfy rules 3 and 4 as far as the bound let them be checked.
-
-## Stop and restart
-
-    docker stop exposure-stage3
-    docker start exposure-stage3
+The budget counts work, not time, so a plan is the same on every replay. When the
+set-search budget is spent, the plan keeps the upgrades it has already chosen. Each of
+them still obeys rule 3. Rule 4 then holds for all single-upgrade closures, but may
+not hold for a multi-upgrade set the search did not reach.
