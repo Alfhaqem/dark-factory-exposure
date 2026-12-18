@@ -40,8 +40,8 @@ CRANE_RE = re.compile(r"(?:(%s):)?([0-9][0-9A-Za-z.+~]*)(?:-([0-9A-Za-z.+~]+))?"
 DIGITS = "0123456789"
 BAD = object()  # marks a request body that is not valid JSON
 PAD_ITEMS = 140  # run lists are padded to this length so that tuple order is run order
-PLAN_MAX_ADD = 6          # upgrades one set search may add to a deployment (RUN.md)
-PLAN_NODE_BUDGET = 20000  # search steps one plan may take (RUN.md)
+PLAN_MAX_ADD = 4          # upgrades one set search may add to a deployment (RUN.md)
+PLAN_WORK = 10000         # rule-3 checks and search steps one plan may take (RUN.md)
 
 
 class ApiError(Exception):
@@ -500,9 +500,10 @@ class Planner:
 
     When a walk adds nothing, the first exposure (in list order) that some set of upgrades
     of its deployment, allowed by rule 3 together, would close gets the set with the
-    fewest upgrades. The set search is bounded by PLAN_MAX_ADD upgrades per set and by
-    PLAN_NODE_BUDGET search steps per plan (see RUN.md). When the bound is hit, the plan
-    keeps the upgrades it has.
+    fewest upgrades. The set search is bounded by PLAN_MAX_ADD upgrades per set, and the
+    whole plan by PLAN_WORK units of work (rule-3 checks and search steps, see RUN.md).
+    When the work runs out, the plan keeps the upgrades it has; each is still checked
+    against rule 3 before it is added.
 
     Rule 3 for one deployment (room decision F4): after its upgrades are applied together,
     (a) every requirement of an upgraded package holds, and (b) every requirement that any
@@ -514,7 +515,7 @@ class Planner:
         self.st = st
         self.day = day
         self.slots = slots
-        self.budget = PLAN_NODE_BUDGET
+        self.work = PLAN_WORK
         self.exhausted = False
         self.upgrades = {}     # deployment id -> {package key: version key}
         self.order = []        # (deployment id, package key, version key), in order added
@@ -563,6 +564,14 @@ class Planner:
             return []
         return [(pk, v) for v in self.newer(pk, run[pk][1])]
 
+    def charge(self):
+        """Spends one unit of the plan's work budget. False once the budget is spent;
+        the plan then keeps the upgrades it already has."""
+        self.work -= 1
+        if self.work <= 0:
+            self.exhausted = True
+        return not self.exhausted
+
     def fits(self, dep_id, adds):
         ids = set(self.slots_used)
         for pk, key in adds:
@@ -570,9 +579,7 @@ class Planner:
         return len(ids) <= self.slots
 
     def search(self, dep_id, upg, adds, remaining):
-        self.budget -= 1
-        if self.budget <= 0:
-            self.exhausted = True
+        if not self.charge():
             return None
         viol = self.violation(dep_id, upg)
         if viol is None:
@@ -626,12 +633,16 @@ class Planner:
                     continue
                 nxt = dict(upg)
                 nxt[pk] = key
+                if not self.charge():
+                    return False
                 if self.fits(dep_id, [(pk, key)]) and self.violation(dep_id, nxt) is None:
                     self.add(dep_id, [(pk, key)])
                     return True
         return False
 
     def close_once(self, todo):
+        if self.exhausted:
+            return False
         for dep_id, rec in todo:
             if rec["pk"] in self.upgrades.get(dep_id, {}):
                 continue

@@ -59,8 +59,10 @@ such an import `as_of` below the highest day the document records is 422.
 
 The set search in a plan is bounded, as room decision F5 requires:
 
-- at most 6 upgrades are added to one deployment by one set (`PLAN_MAX_ADD`);
-- at most 20,000 search steps are taken per plan request (`PLAN_NODE_BUDGET`).
+- at most 4 upgrades are added to one deployment by one set (`PLAN_MAX_ADD`);
+- at most 10,000 work units are spent per plan request (`PLAN_WORK`). One unit is
+  one rule-3 check of a candidate upgrade or one set-search step. The budget counts
+  work rather than time, so a plan is the same on every replay.
 
 When either bound is hit, the plan keeps the upgrades it has already chosen. Those
 upgrades still satisfy rules 3 and 4 as far as the bound let them be checked.
