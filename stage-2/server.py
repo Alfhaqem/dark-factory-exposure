@@ -1194,9 +1194,23 @@ DASHBOARD = """<!doctype html>
     s.hidden = !text;
   }
 
+  // The error message sits before the fleet panel while it is shown, and
+  // after the panel while the fleet is shown, so that the first visible
+  // status element in document order is the one a user sees.
+  function placeError(beforePanel) {
+    var e = el("dashboard-error");
+    var panel = document.getElementById("panel");
+    if (beforePanel) {
+      panel.parentNode.insertBefore(e, panel);
+    } else {
+      panel.parentNode.insertBefore(e, panel.nextSibling);
+    }
+  }
+
   function showError(text) {
     var e = el("dashboard-error");
     e.textContent = text;
+    placeError(true);
     e.hidden = false;
   }
 
@@ -1208,15 +1222,15 @@ DASHBOARD = """<!doctype html>
 
   function clearFleet() {
     opened = false;
-    el("panel").hidden = true;
-    el("refresh-btn").hidden = true;
+    document.getElementById("panel").hidden = true;
+    el("dashboard-refresh").hidden = true;
     el("exposures").replaceChildren();
     el("exposures-empty").hidden = true;
   }
 
   function setBusy(busy) {
-    el("open-btn").disabled = busy;
-    el("refresh-btn").disabled = busy;
+    el("dashboard-open").disabled = busy;
+    el("dashboard-refresh").disabled = busy;
   }
 
   function getJSON(path) {
@@ -1285,7 +1299,7 @@ DASHBOARD = """<!doctype html>
   }
 
   function exposuresPath() {
-    var eco = el("eco-select").value;
+    var eco = el("exposures-ecosystem").value;
     return "/exposures?limit=50" + (eco ? "&ecosystem=" + encodeURIComponent(eco) : "");
   }
 
@@ -1293,7 +1307,7 @@ DASHBOARD = """<!doctype html>
     var mine = ++seq;
     hideError();
     if (useInput) {
-      token = el("token-input").value.trim();
+      token = el("dashboard-token").value.trim();
       if (!token) {
         clearFleet();
         showError("Enter the operations token first.");
@@ -1320,8 +1334,9 @@ DASHBOARD = """<!doctype html>
         } else {
           renderRows(e.body.exposures);
           opened = true;
-          el("panel").hidden = false;
-          el("refresh-btn").hidden = false;
+          placeError(false);
+          document.getElementById("panel").hidden = false;
+          el("dashboard-refresh").hidden = false;
         }
         setStatus("");
         setBusy(false);
@@ -1357,12 +1372,16 @@ DASHBOARD = """<!doctype html>
     });
   }
 
-  el("open-btn").addEventListener("click", function () { load(true); });
-  el("refresh-btn").addEventListener("click", function () { load(false); });
-  el("token-input").addEventListener("keydown", function (ev) {
+  ["dashboard-open", "dashboard-refresh", "dashboard-token", "exposures-ecosystem",
+   "dashboard-error", "dashboard-status", "panel", "exposures", "exposures-empty"].forEach(function (id) {
+    if (id !== "panel" && !el(id)) { throw new Error("missing element " + id); }
+  });
+  el("dashboard-open").addEventListener("click", function () { load(true); });
+  el("dashboard-refresh").addEventListener("click", function () { load(false); });
+  el("dashboard-token").addEventListener("keydown", function (ev) {
     if (ev.key === "Enter") { load(true); }
   });
-  el("eco-select").addEventListener("change", loadExposures);
+  el("exposures-ecosystem").addEventListener("change", loadExposures);
 })();
 </script>
 </body>
