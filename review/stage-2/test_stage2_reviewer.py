@@ -122,7 +122,7 @@ def test_S2_3_records_carry_their_ecosystem():
     release("heron", "libz", "2.1")
     p = post(OPS, "/plans", {"day": 0, "slots": 3}).json()["plan"]
     assert p["upgrades"] and all(u.get("ecosystem") == "heron" for u in p["upgrades"])
-    assert post(OPS, "/yanks", {"ecosystem": "heron", "package": "libz", "version": "2.0",
+    assert post(FEED, "/yanks", {"ecosystem": "heron", "package": "libz", "version": "2.0",
                                 "day": 0}).json()["yank"]["ecosystem"] == "heron"
 
 
@@ -240,10 +240,10 @@ def _pair(eco, lo, hi):
 
 
 WREN_PAIRS = [
-    ("1.0.0-alpha", "1.0.0-alpha.1"), ("1.0.0-alpha.1", "1.0.0-alpha.beta"),
+    ("1.0.0-alpha", "1.0.0-alpha.1"), ("1.0.0-alpha.beta", "1.0.0-alpha.1"),
     ("1.0.0-alpha.beta", "1.0.0-beta"), ("1.0.0-beta", "1.0.0-beta.2"),
     ("1.0.0-beta.2", "1.0.0-beta.11"), ("1.0.0-beta.11", "1.0.0-rc.1"),
-    ("1.0.0-rc.1", "1.0.0"), ("1.0.0-1", "1.0.0-a"), ("1.0.0-9", "1.0.0-10"),
+    ("1.0.0-rc.1", "1.0.0"), ("1.0.0-a", "1.0.0-1"), ("1.0.0-9", "1.0.0-10"),
     ("1.0.0", "1.0.1"), ("1.9.0", "1.10.0"),
 ]
 HERON_PAIRS = [

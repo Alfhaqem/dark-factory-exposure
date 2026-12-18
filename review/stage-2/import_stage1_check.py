@@ -58,9 +58,19 @@ doc = call(s1, "GET", "/_test/export", key=None).json()
 assert call(s2, "POST", "/_test/reset", body=FLEET, key=None).status_code == 204
 r = call(s2, "POST", "/_test/import", body=doc, key=None)
 check(r.status_code == 204, f"import of stage-1 export answers 204 (got {r.status_code})")
-check(call(s2, "GET", "/exposures", OPS, key=None).json() == exposures1,
-      "exposures after import equal stage-1 exposures")
-check(call(s2, "GET", "/summary", OPS, key=None).json() == summary1,
+def plain_only(obj):
+    """Stage 2 adds `ecosystem` to records; a stage-1 record has none. Imported packages are
+    plain, so drop `ecosystem: plain` from stage 2's answer before comparing with stage 1."""
+    if isinstance(obj, dict):
+        return {k: plain_only(v) for k, v in obj.items() if not (k == "ecosystem" and v == "plain")}
+    if isinstance(obj, list):
+        return [plain_only(v) for v in obj]
+    return obj
+
+
+check(plain_only(call(s2, "GET", "/exposures", OPS, key=None).json()) == exposures1,
+      "exposures after import equal stage-1 exposures (ecosystem plain aside)")
+check(plain_only(call(s2, "GET", "/summary", OPS, key=None).json()) == summary1,
       "summary after import equals stage-1 summary")
 dep = call(s2, "GET", "/deployments/d1", OPS, key=None).json()["deployment"]
 check(all(p.get("ecosystem") == "plain" for p in dep["packages"]),
