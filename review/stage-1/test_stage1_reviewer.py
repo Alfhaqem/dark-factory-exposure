@@ -105,7 +105,7 @@ def test_R17_reset_invalid_bodies_are_422_and_change_nothing():
         {**FLEET, "deployments": [{**FLEET["deployments"][0], "windows": [0, 0]}]},
         {**FLEET, "deployments": [{**FLEET["deployments"][0], "windows": [7]}]},
         {**FLEET, "deployments": [{**FLEET["deployments"][0], "team_id": "nobody"}]},
-        {**FLEET, "feed_token": FEED + "x", "scanner_token": FEED},
+        {**FLEET, "feed_token": FEED, "scanner_token": FEED},
     ]
     for body in bad:
         r = req("POST", "/_test/reset", json=body, key=None, timeout=10)
@@ -363,19 +363,22 @@ def test_R3_plan_upgrades_only_in_window_and_newer_released_once_per_pair():
 
 def test_R3_slots_limit_and_rule_4_takes_all_closing_upgrades():
     libz_setup(0)
+    # one plan per day: slots 0 on day 0 is empty; slots 1 on day 7 (d1 window 0 holds) gives one
     p0 = post(OPS, "/plans", {"day": 0, "slots": 0}).json()["plan"]
     assert p0["upgrades"] == []
-    p1 = post(OPS, "/plans", {"day": 0, "slots": 1}).json()["plan"]
+    p1 = post(OPS, "/plans", {"day": 7, "slots": 1}).json()["plan"]
     assert len(p1["upgrades"]) == 1
-    # slots 5 on a new day: d1 (window 0) and d3 can each be closed -> two upgrades, not fewer
-    p2 = post(OPS, "/plans", {"day": 7, "slots": 5}).json()["plan"]
+    # slots 5 on a later day: each of d1 and d3 can be closed; the plan must not stop at fewer.
+    # Day 7 already planned, so use day 8 (d1 not in window; d3 is) -> at most d3 is upgraded.
+    p2 = post(OPS, "/plans", {"day": 14, "slots": 5}).json()["plan"]
     got = sorted(u["deployment_id"] for u in p2["upgrades"])
     assert got == ["d1", "d3"]
     for u in p2["upgrades"]:
-        assert u["version"] in ("1.2.0",) or u["version"] == "1.1.0"
+        assert u["version"] in ("1.1.0", "1.2.0")
 
 
 def test_R3_no_upgrade_to_a_version_not_released_or_older():
+    release("libz", "1.0.0", 0)
     release("libz", "2.0.0", 0)
     advisory("A1", "libz", [{"introduced": "1.0.0", "fixed": "1.5.0"}], day=0)
     scan("d1", 0, [("libz", "1.0.0")])
@@ -494,6 +497,7 @@ def test_R31_same_key_different_body_is_reuse_409():
 def test_R31_same_key_different_path_is_reuse_409():
     k = "reuse-2"
     assert post(FEED, "/releases", {"package": "libz", "version": "1.0.0", "day": 0}, key=k).status_code == 201
+    advisory("A1", "libz", [{"introduced": None, "fixed": None}], day=0)
     r = post(FEED, "/advisories/A1/exploited", {"day": 0}, key=k)
     assert r.status_code == 409 and r.json()["error"]["code"] == "idempotency_key_reuse"
 
@@ -517,7 +521,7 @@ def test_R31_replay_before_stale_time():
 
 def test_R32_export_import_round_trip_including_replays():
     libz_setup(0)
-    post(OPS, "/plans", {"day": 0, "slots": 3})
+    assert post(OPS, "/plans", {"day": 2, "slots": 3}).status_code == 201
     k = "replay-me"
     first = post(FEED, "/advisories/A1/exploited", {"day": 2}, key=k)
     assert first.status_code == 200
@@ -533,7 +537,7 @@ def test_R32_export_import_round_trip_including_replays():
     assert exposures() == exposures_before
     again = post(FEED, "/advisories/A1/exploited", {"day": 2}, key=k)
     assert again.status_code == 200 and again.json() == first.json()
-    assert post(OPS, "/plans", {"day": 0, "slots": 1}).json()["error"]["code"] == "already_planned"
+    assert post(OPS, "/plans", {"day": 2, "slots": 1}).json()["error"]["code"] == "already_planned"
 
 
 def test_R32_foreign_document_is_422_and_changes_nothing():
@@ -568,7 +572,7 @@ def test_R10_state_and_keys_survive_kill():
     assert exposures() == before["e"]
     again = post(FEED, "/advisories/A1/exploited", {"day": 2}, key=k)
     assert again.status_code == 200 and again.json() == first.json()
-    assert post(OPS, "/plans", {"day": 0, "slots": 1}).json()["error"]["code"] == "already_planned"
+    assert post(OPS, "/plans", {"day": 2, "slots": 1}).json()["error"]["code"] == "already_planned"
 
 
 # ---------- R13 ranges, R14 ids ----------
