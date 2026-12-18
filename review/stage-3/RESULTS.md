@@ -89,3 +89,59 @@ Plan timing before each stop (`POST /plans`, the same runs, recorded per request
 | largest staggered | 22 | 0.151 s | 0.048 s |
 
 These cover days 0 to 22 only. No full quarter completed, so no loss figure exists yet, and the per-kind table for the other requests is not available.
+
+---
+
+## Revision f161706 (F12 fix): ACCEPT, with timing note
+
+Clean build: `docker build --no-cache` of `stage-3/` at f161706. The container ran with `--cpus 2 --memory 3g`.
+
+| Check | Result |
+|---|---|
+| Stage-3 acceptance suite (`review/stage-3/test_stage3_reviewer.py`) | 41 of 41 |
+| Stage-1 regression, stage-3 shapes, with restart (R10 run via `RESTART_CMD`) | 68 of 68 |
+| Stage-2 API suite (`review/stage-2/test_stage2_reviewer.py`) | 96 of 96 |
+| Shipped harness, `--stage 3` (`checks3/exp-s3-reviewer-run3`) | stage 3 pass; "claimed stage: 3" (stage 4 ran and failed; not reviewed) |
+| Isolated harness, `--stage 3 --mode isolated` (`checks3/exp-s3-reviewer-isolated3`) | stage 3 pass; "claimed stage: 3" (stage 4 failed; not reviewed) |
+
+### World_3 quarters, one at a time, seed 1 (fresh container, `timing_stage3.py`)
+
+All six complete. The simulator's own rule-4 check and audit pass at every plan. No `WorldError` and no timeout occurred.
+
+| Size | Profile | Calls | Loss | Slowest request | Slowest POST /plans |
+|---|---|---|---|---|---|
+| default | standard | 8858 | 224,254,905 | 0.312 s (POST /plans) | 0.312 s, mean 0.092 s |
+| default | shared | 9078 | 321,947,473 | 0.249 s (POST /plans) | 0.249 s, mean 0.085 s |
+| default | staggered | 9193 | 315,087,379 | 0.141 s (POST /plans) | 0.141 s, mean 0.065 s |
+| largest | standard | 23013 | 1,108,244,815 | 0.323 s (POST /plans) | 0.323 s, mean 0.140 s |
+| largest | shared | 23985 | 1,238,329,944 | 0.312 s (POST /plans) | 0.312 s, mean 0.091 s |
+| largest | staggered | 23890 | 1,241,320,543 | 0.256 s (POST /plans) | 0.256 s, mean 0.093 s |
+
+Per-kind timing for the default standard quarter (max / mean):
+
+| Request | n | max | mean |
+|---|---|---|---|
+| GET /advisories/{id} | 400 | 0.044 s | 0.042 s |
+| GET /deployments/{id} | 3000 | 0.047 s | 0.041 s |
+| GET /exposures | 1016 | 0.194 s | 0.008 s |
+| GET /summary | 15 | 0.049 s | 0.045 s |
+| POST /_test/reset | 1 | 0.010 s | 0.010 s |
+| POST /advisories | 400 | 0.047 s | 0.038 s |
+| POST /advisories/{id}/exploited | 38 | 0.047 s | 0.040 s |
+| POST /deployments/{id}/changes | 94 | 0.047 s | 0.039 s |
+| POST /deployments/{id}/scans | 2921 | 0.058 s | 0.042 s |
+| POST /freezes | 26 | 0.045 s | 0.042 s |
+| POST /plans | 90 | 0.312 s | 0.092 s |
+| POST /releases | 825 | 0.048 s | 0.041 s |
+| POST /tokens | 10 | 0.045 s | 0.044 s |
+| POST /yanks | 23 | 0.045 s | 0.037 s |
+
+Per-kind figures for the other five quarters are in `/tmp/rev-s3-f16-timing.log`. The largest standard quarter (slowest POST /plans overall, 0.323 s) has these values: GET /exposures max 0.167 s, POST /plans max 0.323 s mean 0.140 s, all other kinds at or under 0.058 s.
+
+### Cap / rule-4 finding
+
+The three default-size cases from the 55b8142 rejection (standard seed 1 day 22, shared seed 1 day 24, staggered seed 1 day 21) no longer stop the simulator. All six quarters run to the end with the rule-4 check passing. I did not log the individual upgrade added on those days, so "each added upgrade appears" is shown by the simulator passing those days, not by a per-upgrade log.
+
+### Timing note
+
+The slowest `POST /plans` at default size is 0.312 s, which is under 0.5 s and under the 1 s limit. The coordinator's F11 target was "about 0.3 s", so this is slightly over that wording. Recorded as a note, not a defect.
