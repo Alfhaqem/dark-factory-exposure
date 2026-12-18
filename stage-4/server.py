@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Exposure service, stage 3. Python standard library only.
+"""Exposure service, stage 4. Python standard library only.
 
-State is an append-only journal of requests. Every state-changing request is
-appended to the journal and fsynced before its response is sent. On start the
-journal is replayed; replayed responses must equal the recorded ones, except
-for entries imported from a stage-1 or stage-2 export (marked "v": 1), whose
-recorded responses are kept as they were.
+State is an append-only journal of accepted requests. Every accepted request is appended
+to the journal and fsynced before its response is sent. On start the journal is replayed;
+replayed responses must equal the recorded ones, except for entries imported from a
+stage-1 or stage-2 export (marked "v": 1), whose recorded responses are kept as they were.
 
-Reads with `as_of` replay the accepted requests up to that day into a separate
-state (see Service.state_at); the live state is never rolled back.
+Reads take an optional as_of day and known day. Reads with as_of are answered from
+event logs kept per deployment and advisory, keyed by day and acceptance sequence number
+(see RUN.md). The live state is never rolled back.
 """
 import bisect
 import hashlib
@@ -25,7 +25,7 @@ from urllib.parse import parse_qs, urlsplit
 FORMAT_V1 = "exposure-state-v1"   # stage-1 exports
 FORMAT_V2 = "exposure-state-v2"   # stage-2 exports
 FORMAT_V3 = "exposure-state-v3"   # stage-3 exports
-HIST_KINDS = ("release", "advisory", "exploit", "scan", "change")  # replayed for as_of reads
+FORMAT_V4 = "exposure-state-v4"   # stage-4 exports
 EXPORT_KEY = b"exposure-stage1-export-v1"   # same key as stage 1 so its exports verify
 ECOS = ("plain", "wren", "heron", "crane")
 NUM = r"(?:0|[1-9][0-9]{0,8})"
@@ -257,11 +257,13 @@ def v_range(eco, value):
 
 # ---------------------------------------------------------------- domain
 
-def inside(rec, key):
-    for lo, hi in rec["ranges"]:
-        if (lo is None or key >= lo) and (hi is None or key < hi):
-            return True
-    return False
+
+LATE_DAYS = 14        # a scan may report a day this far below the highest accepted day
+NEVER = 1 << 62       # a sequence number, or a day, past every recorded one
+
+
+def pkg_of(pk):
+    return pk.split("/", 1)
 
 
 def fix_offset(severity):
@@ -274,33 +276,42 @@ def fix_offset(severity):
     return 180
 
 
-def weight(dep, rec, exposure, day):
-    w = dep["crit"] * rec["severity"]
-    if rec["exploited_day"] is not None and rec["exploited_day"] <= day:
-        w *= 10
-    if day > exposure["fix_by"]:
-        w *= 5
-    return w
+def in_range(key, lo, hi):
+    return (lo is None or key >= lo) and (hi is None or key < hi)
 
 
-def pkg_of(pk):
-    return pk.split("/", 1)
+def in_ranges(key, ranges):
+    return any(in_range(key, lo, hi) for lo, hi in ranges)
 
 
-def dep_repr(dep_id, dep):
-    packages = []
-    for pk in sorted(dep["packages"], key=pkg_of):
+def inside(rec, key):
+    return in_ranges(key, rec["ranges"])
+
+
+def score(crit, rec, day):
+    """(weight, overdue, accepted, fix_by, exploited) of an open exposure on `day`
+    (sections 9 and 11, G6, S4-8, S4-12, G13). An accepted exposure weighs 0 and is not
+    overdue."""
+    fix_by = rec["opened_day"] + fix_offset(rec["severity"])
+    exploited = rec["exploited_day"] is not None and rec["exploited_day"] <= day
+    if rec["acc_max"] is not None and rec["acc_max"] >= day:
+        return 0, False, True, fix_by, exploited
+    late = day > fix_by
+    weight = crit * rec["severity"]
+    if exploited:
+        weight *= 10
+    if late:
+        weight *= 5
+    return weight, late, False, fix_by, exploited
+
+
+def dep_repr(dep_id, team, crit, windows, packages, last):
+    listed = []
+    for pk in sorted(packages, key=pkg_of):
         eco, pkg = pkg_of(pk)
-        packages.append({"ecosystem": eco, "package": pkg,
-                         "version": dep["packages"][pk][0]})
-    return {
-        "deployment_id": dep_id,
-        "team_id": dep["team"],
-        "criticality": dep["crit"],
-        "windows": list(dep["windows"]),
-        "packages": packages,
-        "last_scan_day": dep["last_scan"],
-    }
+        listed.append({"ecosystem": eco, "package": pkg, "version": packages[pk][0]})
+    return {"deployment_id": dep_id, "team_id": team, "criticality": crit,
+            "windows": list(windows), "packages": listed, "last_scan_day": last}
 
 
 def adv_repr(adv_id, rec):
@@ -313,26 +324,36 @@ def adv_repr(adv_id, rec):
         "likelihood": rec["likelihood"],
         "published_day": rec["published_day"],
         "exploited_day": rec["exploited_day"],
+        "amended_day": rec["amended_day"],
+        "withdrawn_day": rec["withdrawn_day"],
     }
 
 
 class State:
     def __init__(self):
         self.highest = 0
+        self.floor = None         # after an older import: scans and `known` may not go below it
+        self.as_of_floor = None   # after a stage-1 or stage-2 import: as_of may not go below it
+        self.acc_days = []        # day of each accepted request, by sequence number
+        self.acc_pm = []          # highest day among the first n accepted requests
         self.teams = set()
-        self.deployments = {}      # id -> {team, crit, windows, packages, last_scan, freezes}
-        self.tokens = {}           # token -> identity
-        self.identity_token = {}   # identity -> current token
-        self.held = set()          # every token ever given out
-        self.rel_text = {}         # package key -> {version key: text as released}
-        self.rel_keys = {}         # package key -> sorted list of version keys
-        self.rel_reqs = {}         # package key -> {version key: (requires as written, parsed)}
-        self.yanked = {}           # package key -> set of version keys
-        self.advisories = {}       # id -> record
-        self.adv_by_pk = {}        # package key -> [advisory ids]
-        self.exposures = {}        # deployment id -> {advisory id: {opened_day, fix_by}}
+        self.deployments = {}     # id -> {team, crit, windows, packages, last_scan, freezes, crit0, windows0}
+        self.tokens = {}          # token -> identity
+        self.identity_token = {}  # identity -> current token
+        self.held = set()         # every token ever given out
+        self.rel_text = {}        # package key -> {version key: text as released}
+        self.rel_keys = {}        # package key -> sorted list of version keys
+        self.yanked = {}          # package key -> set of version keys
+        self.rel_reqs = {}        # package key -> {version key: (requires as written, parsed)}
+        self.advisories = {}      # id -> live record
+        self.adv_by_pk = {}       # package key -> [advisory ids]
+        self.adv_log = {}         # id -> [(day, seq, kind, data)] sorted; kinds pub, amend, withdraw, exploit
+        self.dep_scans = {}       # deployment id -> [(day, seq, {pk: (text, key)})] sorted
+        self.dep_changes = {}     # deployment id -> [(day, seq, criticality, windows)] sorted
+        self.dep_acc = {}         # (deployment id, advisory id) -> [(day, seq, until)] sorted
+        self.exposures = {}       # live: deployment id -> {advisory id: exposure record}
         self.plan_days = set()
-        self.idem = {}             # (identity, key) -> {path, body, status, resp}
+        self.idem = {}            # (identity, key) -> {path, body, status, resp}
 
     def add_identity(self, ident, token):
         self.tokens[token] = ident
@@ -384,36 +405,152 @@ def build_reset(body):
         if len(set(windows)) != len(windows):
             raise invalid("windows must be distinct")
         st.deployments[dep_id] = {"team": team_id, "crit": crit, "windows": list(windows),
+                                  "crit0": crit, "windows0": list(windows),
                                   "packages": {}, "last_scan": None, "freezes": []}
     return st
 
 
-def publish_advisory(st, adv_id, rec, day):
-    for dep_id, dep in st.deployments.items():
-        running = dep["packages"].get(rec["pk"])
-        if running is not None and inside(rec, running[1]):
-            st.exposures.setdefault(dep_id, {})[adv_id] = {
-                "opened_day": day, "fix_by": day + fix_offset(rec["severity"])}
+# -- logs: every accepted change is kept with its day and sequence number (G4) --
 
-
-def apply_scan(st, dep_id, day, packages):
+def record_scan(st, dep_id, day, seq, packages):
+    entries = st.dep_scans.setdefault(dep_id, [])
+    bisect.insort(entries, (day, seq, packages))
     dep = st.deployments[dep_id]
-    holding = {}
-    for pk, text, key in packages:
+    dep["packages"] = entries[-1][2]
+    dep["last_scan"] = entries[-1][0]
+
+
+def record_change(st, dep_id, day, seq, crit, windows):
+    entries = st.dep_changes.setdefault(dep_id, [])
+    bisect.insort(entries, (day, seq, crit, windows))
+    dep = st.deployments[dep_id]
+    dep["crit"] = entries[-1][2]
+    dep["windows"] = list(entries[-1][3])
+
+
+def record_acceptance(st, dep_id, adv_id, day, seq, until):
+    bisect.insort(st.dep_acc.setdefault((dep_id, adv_id), []), (day, seq, until))
+
+
+def log_adv(st, adv_id, day, seq, kind, data):
+    bisect.insort(st.adv_log.setdefault(adv_id, []), (day, seq, kind, data))
+
+
+def dep_state(st, dep_id, A, S):
+    """(packages, last scan day, criticality, windows) of a deployment as it stood at the end
+    of day A, counting only requests of sequence number below S."""
+    dep = st.deployments[dep_id]
+    scans = [e for e in st.dep_scans.get(dep_id, ()) if e[1] < S and e[0] <= A]
+    changes = [e for e in st.dep_changes.get(dep_id, ()) if e[1] < S and e[0] <= A]
+    if changes:
+        crit, windows = changes[-1][2], changes[-1][3]
+    else:
+        crit, windows = dep["crit0"], dep["windows0"]
+    if scans:
+        return scans[-1][2], scans[-1][0], crit, windows
+    return {}, None, crit, windows
+
+
+def _opened_day(scans, log, pk):
+    """Day on which the run that holds at the end began: rule 2 at every moment since (S4-7, G8).
+    scans are (day, seq, packages); log entries are (day, seq, kind, data)."""
+    moments = [(e[0], e[1], "s", e[2]) for e in scans]
+    moments += [(e[0], e[1], e[2], e[3]) for e in log if e[2] in ("pub", "amend", "withdraw")]
+    moments.sort(key=lambda m: (m[0], m[1]))
+    version = None
+    ranges = []
+    published = withdrawn = False
+    start = None
+    for day, _seq, kind, data in moments:
+        if kind == "s":
+            entry = data.get(pk)
+            version = entry[1] if entry is not None else None
+        elif kind == "pub":
+            published = True
+            ranges = data[1]
+        elif kind == "amend":
+            ranges = data[1]
+        else:
+            withdrawn = True
+        holds = published and not withdrawn and version is not None and in_ranges(version, ranges)
+        if holds:
+            if start is None:
+                start = day
+        else:
+            start = None
+    return start
+
+
+def open_exposures(st, dep_id, A, S):
+    """Exposures of one deployment that hold at the end of day A, counting only requests of
+    sequence number below S. Each record carries what scoring and reads need."""
+    scans = [e for e in st.dep_scans.get(dep_id, ()) if e[1] < S and e[0] <= A]
+    if not scans:
+        return {}
+    packages = scans[-1][2]
+    out = {}
+    for pk, (text, key) in packages.items():
         for adv_id in st.adv_by_pk.get(pk, ()):
-            rec = st.advisories[adv_id]
-            if inside(rec, key):
-                holding[adv_id] = rec
-    current = st.exposures.setdefault(dep_id, {})
-    for adv_id in list(current):
-        if adv_id not in holding:
-            del current[adv_id]
-    for adv_id, rec in holding.items():
-        if adv_id not in current:
-            current[adv_id] = {"opened_day": day,
-                               "fix_by": day + fix_offset(rec["severity"])}
-    dep["packages"] = {pk: (text, key) for pk, text, key in packages}
-    dep["last_scan"] = day
+            # An exploit's since is a day of its own: a flag dated later counts from since (S4-5).
+            log = [e for e in st.adv_log.get(adv_id, ())
+                   if e[1] < S and (e[0] <= A or e[2] == "exploit")]
+            if not log or log[0][2] != "pub":
+                continue
+            ranges_out = ranges = severity = None
+            withdrawn = False
+            exploited_day = None
+            for e in log:
+                if e[2] in ("pub", "amend"):
+                    ranges_out, ranges, severity = e[3]
+                elif e[2] == "withdraw":
+                    withdrawn = True
+                elif e[2] == "exploit":
+                    exploited_day = e[3]
+            if withdrawn or not in_ranges(key, ranges):
+                continue
+            opened = _opened_day(scans, log, pk)
+            accepted = [e[2] for e in st.dep_acc.get((dep_id, adv_id), ()) if e[1] < S and e[0] <= A]
+            eco, name = pkg_of(pk)
+            out[adv_id] = {
+                "opened_day": opened, "eco": eco, "pkg": name, "pk": pk,
+                "version": text, "severity": severity, "ranges": ranges,
+                "ranges_out": ranges_out, "exploited_day": exploited_day,
+                "acc_max": max(accepted) if accepted else None,
+            }
+    return out
+
+
+def view_at(st, A, S):
+    """Every deployment as it stood at the end of day A, counting requests below S."""
+    view = {}
+    for dep_id, dep in st.deployments.items():
+        packages, last, crit, windows = dep_state(st, dep_id, A, S)
+        view[dep_id] = {"team": dep["team"], "packages": packages, "last_scan": last,
+                        "crit": crit, "windows": windows,
+                        "exposures": open_exposures(st, dep_id, A, S)}
+    return view
+
+
+def live_view(st):
+    return {dep_id: {"team": dep["team"], "packages": dep["packages"],
+                     "last_scan": dep["last_scan"], "crit": dep["crit"],
+                     "windows": dep["windows"], "exposures": st.exposures.get(dep_id, {})}
+            for dep_id, dep in st.deployments.items()}
+
+
+def refresh_dep(st, dep_id):
+    """Recomputes the live exposures of one deployment (everything recorded so far)."""
+    recs = open_exposures(st, dep_id, NEVER, NEVER)
+    if recs:
+        st.exposures[dep_id] = recs
+    else:
+        st.exposures.pop(dep_id, None)
+
+
+def refresh_pk(st, pk):
+    for dep_id, dep in st.deployments.items():
+        if pk in dep["packages"]:
+            refresh_dep(st, dep_id)
 
 
 def is_frozen(dep, day):
@@ -423,6 +560,7 @@ def is_frozen(dep, day):
     return False
 
 
+
 def slot_of(dep_id, pk, key):
     """Slot identity of one upgrade: a plain upgrade takes a slot of its own; wren,
     heron and crane upgrades to one version share a slot, on any deployments."""
@@ -430,10 +568,6 @@ def slot_of(dep_id, pk, key):
     if eco == "plain":
         return ("unique", dep_id, pk)
     return (eco, pk, key)
-
-
-def in_range(key, lo, hi):
-    return (lo is None or key >= lo) and (hi is None or key < hi)
 
 
 def requirements_of(st, pk, key):
@@ -651,13 +785,14 @@ class Planner:
             dep = self.st.deployments[dep_id]
             if (self.day % 7) not in dep["windows"] or is_frozen(dep, self.day):
                 continue
-            for adv_id, exposure in self.st.exposures.get(dep_id, {}).items():
-                rec = self.st.advisories[adv_id]
-                ranked.append((-weight(dep, rec, exposure, self.day), dep_id, adv_id))
-        ranked.sort()
+            for adv_id, rec in self.st.exposures.get(dep_id, {}).items():
+                w, _late, accepted, _fix_by, _exp = score(dep["crit"], rec, self.day)
+                if accepted:
+                    continue  # an accepted exposure is left off the plan (G13)
+                ranked.append((-w, dep_id, adv_id, rec))
+        ranked.sort(key=lambda r: (r[0], r[1], r[2]))
         todo = []
-        for rank, (_w, dep_id, adv_id) in enumerate(ranked):
-            rec = self.st.advisories[adv_id]
+        for rank, (_w, dep_id, _adv_id, rec) in enumerate(ranked):
             todo.append((rank, dep_id, rec))
             self.dep_exps.setdefault(dep_id, []).append((rank, rec))
         bests = {dep_id: self.best_single(dep_id) for dep_id in self.dep_exps}
@@ -698,6 +833,8 @@ def compute_plan(st, day, slots):
                     "version": st.rel_text[pk][key]})
     return out
 
+
+# ---------------------------------------------------------------- mutations
 
 # ---------------------------------------------------------------- mutations
 
@@ -745,25 +882,90 @@ def exec_advisory(st, ident, a):
         raise ApiError(409, "already_exists")
     rec = {"eco": a["eco"], "pkg": a["pkg"], "pk": a["pk"], "ranges_out": a["ranges_out"],
            "ranges": a["ranges"], "severity": a["severity"], "likelihood": a["likelihood"],
-           "published_day": a["day"], "exploited_day": None}
+           "published_day": a["day"], "exploited_day": None, "amended_day": None,
+           "withdrawn_day": None}
     st.advisories[a["id"]] = rec
     st.adv_by_pk.setdefault(a["pk"], []).append(a["id"])
-    publish_advisory(st, a["id"], rec, a["day"])
+    log_adv(st, a["id"], a["day"], a["seq"], "pub",
+            (rec["ranges_out"], rec["ranges"], rec["severity"]))
+    refresh_pk(st, a["pk"])
     return 201, {"advisory": adv_repr(a["id"], rec)}
 
 
-def prep_exploit(st, ident, params, body):
+def prep_amend(st, ident, params, body):
+    if params["id"] not in st.advisories:
+        raise ApiError(404, "not_found", "no such advisory")
+    obj = v_obj(body, ["day"], ["ranges", "severity"])
+    if "ranges" not in obj and "severity" not in obj:
+        raise invalid("an amendment needs ranges or severity")
+    eco = st.advisories[params["id"]]["eco"]
+    a = {"day": v_day(obj["day"]), "id": params["id"]}
+    if "ranges" in obj:
+        ranges = obj["ranges"]
+        if not isinstance(ranges, list) or not 1 <= len(ranges) <= 10:
+            raise invalid("ranges must hold 1 to 10 ranges")
+        parsed = [v_range(eco, item) for item in ranges]
+        a["ranges_out"] = [out for out, _b in parsed]
+        a["ranges"] = [b for _o, b in parsed]
+    if "severity" in obj:
+        a["severity"] = v_int(obj["severity"], 0, 100, "severity")
+    return a
+
+
+def exec_amend(st, ident, a):
+    rec = st.advisories[a["id"]]
+    if rec["withdrawn_day"] is not None:
+        raise ApiError(409, "withdrawn")
+    if "ranges_out" in a:
+        rec["ranges_out"], rec["ranges"] = a["ranges_out"], a["ranges"]
+    if "severity" in a:
+        rec["severity"] = a["severity"]
+    rec["amended_day"] = a["day"]
+    log_adv(st, a["id"], a["day"], a["seq"], "amend",
+            (rec["ranges_out"], rec["ranges"], rec["severity"]))
+    refresh_pk(st, rec["pk"])
+    return 200, {"advisory": adv_repr(a["id"], rec)}
+
+
+def prep_withdraw(st, ident, params, body):
     if params["id"] not in st.advisories:
         raise ApiError(404, "not_found", "no such advisory")
     obj = v_obj(body, ["day"])
     return {"day": v_day(obj["day"]), "id": params["id"]}
 
 
+def exec_withdraw(st, ident, a):
+    rec = st.advisories[a["id"]]
+    if rec["withdrawn_day"] is not None:
+        raise ApiError(409, "withdrawn")
+    rec["withdrawn_day"] = a["day"]
+    log_adv(st, a["id"], a["day"], a["seq"], "withdraw", None)
+    refresh_pk(st, rec["pk"])
+    return 200, {"advisory": adv_repr(a["id"], rec)}
+
+
+def prep_exploit(st, ident, params, body):
+    if params["id"] not in st.advisories:
+        raise ApiError(404, "not_found", "no such advisory")
+    obj = v_obj(body, ["day"], ["since"])
+    day = v_day(obj["day"])
+    since = day
+    if "since" in obj:
+        since = v_int(obj["since"], 0, day, "since")
+    return {"day": day, "id": params["id"], "since": since}
+
+
 def exec_exploit(st, ident, a):
     rec = st.advisories[a["id"]]
+    if rec["withdrawn_day"] is not None:
+        raise ApiError(409, "withdrawn")
     if rec["exploited_day"] is not None:
         raise ApiError(409, "already_exploited")
-    rec["exploited_day"] = a["day"]
+    if a["since"] < rec["published_day"]:
+        raise ApiError(409, "before_publication")
+    rec["exploited_day"] = a["since"]
+    log_adv(st, a["id"], a["day"], a["seq"], "exploit", a["since"])
+    refresh_pk(st, rec["pk"])
     return 200, {"advisory": adv_repr(a["id"], rec)}
 
 
@@ -792,8 +994,12 @@ def exec_scan(st, ident, a):
     for pk, text, key in a["packages"]:
         if key not in st.rel_text.get(pk, {}):
             raise ApiError(409, "unknown_release")
-    apply_scan(st, a["dep"], a["day"], a["packages"])
-    return 200, {"deployment": dep_repr(a["dep"], st.deployments[a["dep"]])}
+    record_scan(st, a["dep"], a["day"], a["seq"],
+                {pk: (text, key) for pk, text, key in a["packages"]})
+    refresh_dep(st, a["dep"])
+    dep = st.deployments[a["dep"]]
+    return 200, {"deployment": dep_repr(a["dep"], dep["team"], dep["crit"], dep["windows"],
+                                        dep["packages"], dep["last_scan"])}
 
 
 def prep_change(st, ident, params, body):
@@ -819,11 +1025,11 @@ def prep_change(st, ident, params, body):
 
 def exec_change(st, ident, a):
     dep = st.deployments[a["dep"]]
-    if "crit" in a:
-        dep["crit"] = a["crit"]
-    if "windows" in a:
-        dep["windows"] = a["windows"]
-    return 200, {"deployment": dep_repr(a["dep"], dep)}
+    crit = a.get("crit", dep["crit"])
+    windows = a.get("windows", dep["windows"])
+    record_change(st, a["dep"], a["day"], a["seq"], crit, windows)
+    return 200, {"deployment": dep_repr(a["dep"], dep["team"], dep["crit"], dep["windows"],
+                                        dep["packages"], dep["last_scan"])}
 
 
 def prep_token(st, ident, params, body):
@@ -910,9 +1116,34 @@ def exec_freeze(st, ident, a):
                             "until": a["until"], "day": a["day"]}}
 
 
+def prep_acceptance(st, ident, params, body):
+    obj = v_obj(body, ["deployment_id", "advisory_id", "until", "day"])
+    dep_id = v_pattern(obj["deployment_id"], ID_RE, "deployment_id")
+    adv_id = v_pattern(obj["advisory_id"], ID_RE, "advisory_id")
+    day = v_day(obj["day"])
+    until = v_day(obj["until"])
+    if until < day:
+        raise invalid("until must be at least day")
+    return {"day": day, "dep": dep_id, "adv": adv_id, "until": until}
+
+
+def exec_acceptance(st, ident, a):
+    dep = st.deployments.get(a["dep"])
+    if dep is None or (ident.startswith("team:") and dep["team"] != ident[5:]):
+        raise ApiError(404, "not_found", "no such deployment")
+    if a["adv"] not in st.exposures.get(a["dep"], {}):
+        raise ApiError(409, "not_exposed")
+    record_acceptance(st, a["dep"], a["adv"], a["day"], a["seq"], a["until"])
+    refresh_dep(st, a["dep"])
+    return 201, {"acceptance": {"deployment_id": a["dep"], "advisory_id": a["adv"],
+                                "from": a["day"], "until": a["until"]}}
+
+
 MUTATIONS = {
     "release": {"roles": {"feed"}, "prep": prep_release, "exec": exec_release},
     "advisory": {"roles": {"feed"}, "prep": prep_advisory, "exec": exec_advisory},
+    "amend": {"roles": {"feed"}, "prep": prep_amend, "exec": exec_amend},
+    "withdraw": {"roles": {"feed"}, "prep": prep_withdraw, "exec": exec_withdraw},
     "exploit": {"roles": {"feed"}, "prep": prep_exploit, "exec": exec_exploit},
     "scan": {"roles": {"scanner"}, "prep": prep_scan, "exec": exec_scan},
     "change": {"roles": {"ops"}, "prep": prep_change, "exec": exec_change},
@@ -920,6 +1151,7 @@ MUTATIONS = {
     "plan": {"roles": {"ops"}, "prep": prep_plan, "exec": exec_plan},
     "yank": {"roles": {"feed"}, "prep": prep_yank, "exec": exec_yank},
     "freeze": {"roles": {"team", "ops"}, "prep": prep_freeze, "exec": exec_freeze},
+    "acceptance": {"roles": {"team", "ops"}, "prep": prep_acceptance, "exec": exec_acceptance},
 }
 
 PATTERNS = [
@@ -932,6 +1164,8 @@ PATTERNS = [
     (r"/advisories", {"POST": "advisory"}),
     (r"/advisories/([^/]+)", {"GET": "advisory_get"}),
     (r"/advisories/([^/]+)/exploited", {"POST": "exploit"}),
+    (r"/advisories/([^/]+)/amendments", {"POST": "amend"}),
+    (r"/advisories/([^/]+)/withdrawal", {"POST": "withdraw"}),
     (r"/deployments/([^/]+)", {"GET": "deployment_get"}),
     (r"/deployments/([^/]+)/scans", {"POST": "scan"}),
     (r"/deployments/([^/]+)/changes", {"POST": "change"}),
@@ -941,6 +1175,7 @@ PATTERNS = [
     (r"/tokens", {"POST": "token"}),
     (r"/yanks", {"POST": "yank"}),
     (r"/freezes", {"POST": "freeze"}),
+    (r"/acceptances", {"POST": "acceptance"}),
 ]
 
 
@@ -970,10 +1205,6 @@ class Service:
         self.st = State()
         self.journal = []
         self.fh = None
-        self.floor = None         # earliest as_of after a stage-1 or stage-2 import
-        self._hist = None         # replayed state for as_of reads, and its position
-        self._hist_pos = 0
-        self._hist_day = 0
         if os.path.exists(self.path):
             with open(self.path, "rb") as f:
                 data = f.read()
@@ -1019,6 +1250,13 @@ class Service:
                 status, resp = 204, None
             except ApiError as err:
                 status, resp = err.status, error_body(err)
+        elif lenient and entry["s"] // 100 != 2:
+            # A refusal recorded by an older service changed nothing then and changes nothing now.
+            if entry["k"] is not None:
+                self.st.idem[(entry["c"], entry["k"])] = {
+                    "path": entry["p"], "body": canon(entry["b"]),
+                    "status": entry["s"], "resp": entry["r"]}
+            return
         else:
             name, params = route(entry["m"], entry["p"])
             try:
@@ -1045,6 +1283,13 @@ class Service:
         return ident
 
     # -- mutations -----------------------------------------------------
+    def _day_floor(self, name):
+        """The lowest day a request may carry (S4-9, G11, G15)."""
+        st = self.st
+        if name == "scan":
+            return max(st.highest - LATE_DAYS, st.floor or 0)
+        return st.highest
+
     def mutate(self, ident, method, path, params, key, body, name):
         """Returns (status, response, journal_entry_or_None)."""
         spec = MUTATIONS[name]
@@ -1059,115 +1304,110 @@ class Service:
             if record["path"] == path and record["body"] == body_text:
                 return record["status"], record["resp"], None
             raise ApiError(409, "idempotency_key_reuse")
+        st = self.st
         try:
-            if a["day"] < self.st.highest:
+            if a["day"] < self._day_floor(name):
                 raise ApiError(409, "stale_time")
-            status, resp = spec["exec"](self.st, ident, a)
-            self.st.highest = a["day"]
+            a["seq"] = len(st.acc_days)
+            status, resp = spec["exec"](st, ident, a)
+            st.acc_days.append(a["day"])
+            st.acc_pm.append(max(a["day"], st.acc_pm[-1] if st.acc_pm else 0))
+            st.highest = max(st.highest, a["day"])
         except ApiError as err:
             status, resp = err.status, error_body(err)
-        self.st.idem[(ident, key)] = {"path": path, "body": body_text,
-                                      "status": status, "resp": resp}
+        st.idem[(ident, key)] = {"path": path, "body": body_text,
+                                 "status": status, "resp": resp}
         entry = {"c": ident, "m": method, "p": path, "k": key, "b": body,
                  "s": status, "r": resp}
         return status, resp, entry
 
     # -- reads ---------------------------------------------------------
-    def _as_of(self, query):
-        """The as_of day of a read, or None when the query has none (F6, F7)."""
+    def _time(self, query):
+        """(as_of, known) of a read, validated in the order of G10 (as_of, then known)."""
+        st = self.st
+        as_of = None
         values = query.get("as_of")
-        if not values:
-            return None
-        if len(values) > 1 or not re.fullmatch(r"[0-9]{1,9}", values[0]):
-            raise invalid("as_of must be a day")
-        day = int(values[0])
-        if day > self.st.highest or (self.floor is not None and day < self.floor):
-            raise invalid("as_of is outside the recorded days")
-        return day
+        if values:
+            if len(values) > 1 or not re.fullmatch(r"[0-9]{1,9}", values[0]):
+                raise invalid("as_of must be a day")
+            as_of = int(values[0])
+            if as_of > st.highest or (st.as_of_floor is not None and as_of < st.as_of_floor):
+                raise invalid("as_of is outside the recorded days")
+        known = None
+        values = query.get("known")
+        if values:
+            if as_of is None:
+                raise invalid("known needs as_of")
+            if len(values) > 1 or not re.fullmatch(r"[0-9]{1,9}", values[0]):
+                raise invalid("known must be a day")
+            known = int(values[0])
+            if known < as_of or known > st.highest or (st.floor is not None and known < st.floor):
+                raise invalid("known is outside the recorded days")
+        return as_of, known
 
-    def _view(self, as_of):
-        """(state, day) to read: the live state, or the state at the end of as_of."""
+    def _limit(self, known):
+        """The sequence number S of a known read: requests below S are the ones accepted
+        before the first request dated after known (G9)."""
+        if known is None:
+            return NEVER
+        idx = bisect.bisect_right(self.st.acc_pm, known)
+        return idx if idx < len(self.st.acc_pm) else NEVER
+
+    def _view(self, as_of, known):
+        """(deployments and their exposures, day read) for the request's as_of and known."""
+        st = self.st
         if as_of is None:
-            return self.st, self.st.highest
-        return self.state_at(as_of), as_of
-
-    def state_at(self, as_of):
-        """The state after every accepted request whose day is at most as_of (F7, F8).
-        Plans and tokens do not change what is read, so they are not replayed. The
-        replayed prefix is kept, so reads at rising days cost only the new requests."""
-        if self._hist is None or as_of < self._hist_day:
-            self._hist = State()
-            self._hist_pos = 0
-        st = self._hist
-        pos = self._hist_pos
-        while pos < len(self.journal):
-            entry = self.journal[pos]
-            if entry["s"] // 100 != 2:
-                pos += 1
-                continue
-            if entry["p"] == "/_test/reset":
-                st = build_reset(entry["b"])
-                self._hist = st
-                pos += 1
-                continue
-            if entry["b"]["day"] > as_of:
-                break
-            name, params = route(entry["m"], entry["p"])
-            if name in HIST_KINDS:
-                spec = MUTATIONS[name]
-                try:
-                    a = spec["prep"](st, entry["c"], params, entry["b"])
-                    spec["exec"](st, entry["c"], a)
-                except ApiError:
-                    pass
-            pos += 1
-        self._hist_pos = pos
-        self._hist_day = as_of
-        return st
+            return live_view(st), st.highest
+        return view_at(st, as_of, self._limit(known)), as_of
 
     def _read(self, ident, name, params, query):
         kind = kind_of(ident)
         team = ident[5:] if kind == "team" else None
+        st = self.st
         if name == "advisory_get":
             if kind != "ops":
                 raise ApiError(403, "forbidden")
-            rec = self.st.advisories.get(params["id"])
+            rec = st.advisories.get(params["id"])
             if rec is None:
                 raise ApiError(404, "not_found", "no such advisory")
             return 200, {"advisory": adv_repr(params["id"], rec)}
         if name == "deployment_get":
             if kind not in ("team", "ops"):
                 raise ApiError(403, "forbidden")
-            as_of = self._as_of(query)
-            st, _day = self._view(as_of)
+            as_of, known = self._time(query)
             dep = st.deployments.get(params["id"])
             if dep is None or (team is not None and dep["team"] != team):
                 raise ApiError(404, "not_found", "no such deployment")
-            return 200, {"deployment": dep_repr(params["id"], dep)}
+            if as_of is None:
+                return 200, {"deployment": dep_repr(params["id"], dep["team"], dep["crit"],
+                                                    dep["windows"], dep["packages"],
+                                                    dep["last_scan"])}
+            packages, last, crit, windows = dep_state(st, params["id"], as_of, self._limit(known))
+            return 200, {"deployment": dep_repr(params["id"], dep["team"], crit, windows,
+                                                packages, last)}
         if name == "summary":
             if kind != "ops":
                 raise ApiError(403, "forbidden")
-            as_of = self._as_of(query)
-            st, day = self._view(as_of)
-            return 200, self._summary(st, day)
+            as_of, known = self._time(query)
+            view, day = self._view(as_of, known)
+            return 200, self._summary(view, day)
         if name == "exposures":
             if kind not in ("team", "ops"):
                 raise ApiError(403, "forbidden")
             return 200, self._exposures(team, query)
         raise ApiError(404, "not_found", "no such route")
 
-    def _summary(self, st, day):
+    def _summary(self, view, day):
         open_count = overdue = exploited = risk = 0
-        for dep_id, exps in st.exposures.items():
-            dep = st.deployments[dep_id]
-            for adv_id, exposure in exps.items():
-                rec = st.advisories[adv_id]
+        for dep in view.values():
+            for rec in dep["exposures"].values():
+                weight, late, _accepted, _fix_by, exploit = score(dep["crit"], rec, day)
                 open_count += 1
-                if day > exposure["fix_by"]:
+                if late:
                     overdue += 1
-                if rec["exploited_day"] is not None and rec["exploited_day"] <= day:
+                if exploit:
                     exploited += 1
-                risk += weight(dep, rec, exposure, day)
+                risk += weight
         return {"day": day, "open_exposures": open_count, "overdue": overdue,
                 "exploited_open": exploited, "risk": risk}
 
@@ -1199,23 +1439,24 @@ class Service:
                     or not ID_RE.fullmatch(match.group(2)):
                 raise invalid("after is malformed")
             after = (match.group(1), match.group(2))
-        as_of = self._as_of(query)
+        as_of, known = self._time(query)
         eco_filter = single("ecosystem")
         if eco_filter is not None and eco_filter not in ECOS:
             raise invalid("ecosystem must be plain, wren, heron or crane")
-        st, day = self._view(as_of)
+        view, day = self._view(as_of, known)
         if dep_filter is not None:
-            dep = st.deployments.get(dep_filter)
+            dep = view.get(dep_filter)
             if dep is None or (team is not None and dep["team"] != team):
                 raise ApiError(404, "not_found", "no such deployment")
         keys = []
-        for dep_id in sorted(st.exposures):
+        for dep_id in sorted(view):
             if dep_filter is not None and dep_id != dep_filter:
                 continue
-            if team is not None and st.deployments[dep_id]["team"] != team:
+            dep = view[dep_id]
+            if team is not None and dep["team"] != team:
                 continue
-            for adv_id in sorted(st.exposures[dep_id]):
-                if eco_filter is not None and st.advisories[adv_id]["eco"] != eco_filter:
+            for adv_id in sorted(dep["exposures"]):
+                if eco_filter is not None and dep["exposures"][adv_id]["eco"] != eco_filter:
                     continue
                 keys.append((dep_id, adv_id))
         if after is not None:
@@ -1224,21 +1465,22 @@ class Service:
         vias = {}
         rows = []
         for dep_id, adv_id in page:
-            dep = st.deployments[dep_id]
-            rec = st.advisories[adv_id]
-            exposure = st.exposures[dep_id][adv_id]
+            dep = view[dep_id]
+            rec = dep["exposures"][adv_id]
             if dep_id not in vias:
-                vias[dep_id] = via_map(st, dep)
+                vias[dep_id] = via_map(self.st, dep)
+            _w, late, accepted, fix_by, exploited = score(dep["crit"], rec, day)
             rows.append({
                 "deployment_id": dep_id,
                 "advisory_id": adv_id,
                 "ecosystem": rec["eco"],
                 "package": rec["pkg"],
-                "version": dep["packages"][rec["pk"]][0],
-                "opened_day": exposure["opened_day"],
-                "fix_by": exposure["fix_by"],
-                "exploited": rec["exploited_day"] is not None and rec["exploited_day"] <= day,
-                "overdue": day > exposure["fix_by"],
+                "version": rec["version"],
+                "opened_day": rec["opened_day"],
+                "fix_by": fix_by,
+                "exploited": exploited,
+                "overdue": late,
+                "accepted_until": rec["acc_max"] if accepted else None,
                 "via": list(vias[dep_id][rec["pk"]]),
             })
         return {"exposures": rows, "has_more": len(keys) > limit}
@@ -1252,8 +1494,6 @@ class Service:
         with self.lock:
             self.st = state
             self.journal = [entry]
-            self.floor = None
-            self._hist = None
             self._rewrite(self.journal)
         return 204, None
 
@@ -1261,12 +1501,12 @@ class Service:
         with self.lock:
             entries = list(self.journal)
         mac = hmac.new(EXPORT_KEY, canon(entries).encode("utf-8"), hashlib.sha256).hexdigest()
-        return 200, {"format": FORMAT_V3, "entries": entries, "mac": mac}
+        return 200, {"format": FORMAT_V4, "entries": entries, "mac": mac}
 
     def _import(self, raw):
         doc = v_obj(parse_body(raw), ["format", "entries", "mac"])
         fmt, entries, mac = doc["format"], doc["entries"], doc["mac"]
-        if fmt not in (FORMAT_V1, FORMAT_V2, FORMAT_V3) or not isinstance(entries, list) \
+        if fmt not in (FORMAT_V1, FORMAT_V2, FORMAT_V3, FORMAT_V4) or not isinstance(entries, list) \
                 or not entries or not isinstance(mac, str):
             raise invalid("not a document produced by this service")
         expected = hmac.new(EXPORT_KEY, canon(entries).encode("utf-8"), hashlib.sha256).hexdigest()
@@ -1278,40 +1518,41 @@ class Service:
             if not isinstance(entry, dict):
                 raise invalid("malformed journal entry")
             keys = set(entry)
-            if fmt == FORMAT_V1:
-                # Stage-1 entries carry no requires and replay leniently (F9).
-                if keys != base:
-                    raise invalid("malformed journal entry")
-                prepared.append(dict(entry, v=1))
-            elif fmt == FORMAT_V2:
-                # Stage-2 responses came from the stage-2 plan, so they are kept as recorded.
-                if keys == base or (keys == base | {"v"} and entry["v"] == 1):
-                    prepared.append(dict(entry, v=1))
-                else:
-                    raise invalid("malformed journal entry")
-            else:
+            if fmt == FORMAT_V4:
                 if keys == base:
                     prepared.append(dict(entry))
                 elif keys == base | {"v"} and entry["v"] == 1:
                     prepared.append(dict(entry))
                 else:
                     raise invalid("malformed journal entry")
+            else:
+                # Stage-1, -2 and -3 entries replay leniently: their recorded responses are
+                # kept as they were, and a response completed before the export is repeated
+                # exactly as it was (F9, G15).
+                if fmt == FORMAT_V1 and keys != base:
+                    raise invalid("malformed journal entry")
+                if fmt in (FORMAT_V2, FORMAT_V3) and not (keys == base or keys == base | {"v"}):
+                    raise invalid("malformed journal entry")
+                prepared.append(dict(entry, v=1))
         if prepared[0]["p"] != "/_test/reset" or prepared[0]["m"] != "POST":
             raise invalid("document must begin with a reset")
         with self.lock:
-            saved = (self.st, self.journal, self.floor)
+            saved = (self.st, self.journal)
             self.st = State()
             self.journal = []
             try:
                 for entry in prepared:
                     self._apply_entry(entry)
                     self.journal.append(entry)
+                if fmt != FORMAT_V4:
+                    # No scan and no known read may go below the import's highest day (G15).
+                    self.st.floor = self.st.highest
+                if fmt in (FORMAT_V1, FORMAT_V2):
+                    # Stage-1 and stage-2 documents also leave earlier days unreadable (F9).
+                    self.st.as_of_floor = self.st.highest
             except Exception:
-                self.st, self.journal, self.floor = saved
+                self.st, self.journal = saved
                 raise invalid("document does not replay")
-            # A stage-1 or stage-2 document leaves earlier days unreadable (F9).
-            self.floor = None if fmt == FORMAT_V3 else self.st.highest
-            self._hist = None
             self._rewrite(self.journal)
         return 204, None
 
@@ -1667,7 +1908,7 @@ SERVICE = None
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "exposure/2"
+    server_version = "exposure/4"
     sys_version = ""
 
     def log_message(self, fmt, *args):
@@ -1736,7 +1977,7 @@ def main():
     port = int(os.environ.get("PORT", "8080"))
     SERVICE = Service(os.environ.get("DATA_DIR", "/data"))
     server = Server(("0.0.0.0", port), Handler)
-    print("exposure stage 3 listening on port %d" % port, flush=True)
+    print("exposure stage 4 listening on port %d" % port, flush=True)
     server.serve_forever()
 
 
