@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Exposure service, stage 2. Python standard library only.
+"""Exposure service, stage 3. Python standard library only.
 
 State is an append-only journal of requests. Every state-changing request is
 appended to the journal and fsynced before its response is sent. On start the
 journal is replayed; replayed responses must equal the recorded ones, except
-for entries imported from a stage-1 export (marked "v": 1), whose recorded
-responses are kept as they were.
+for entries imported from a stage-1 or stage-2 export (marked "v": 1), whose
+recorded responses are kept as they were.
+
+Reads with `as_of` replay the accepted requests up to that day into a separate
+state (see Service.state_at); the live state is never rolled back.
 """
 import bisect
 import hashlib
@@ -21,6 +24,8 @@ from urllib.parse import parse_qs, urlsplit
 
 FORMAT_V1 = "exposure-state-v1"   # stage-1 exports
 FORMAT_V2 = "exposure-state-v2"   # stage-2 exports
+FORMAT_V3 = "exposure-state-v3"   # stage-3 exports
+HIST_KINDS = ("release", "advisory", "exploit", "scan", "change")  # replayed for as_of reads
 EXPORT_KEY = b"exposure-stage1-export-v1"   # same key as stage 1 so its exports verify
 ECOS = ("plain", "wren", "heron", "crane")
 NUM = r"(?:0|[1-9][0-9]{0,8})"
@@ -35,6 +40,8 @@ CRANE_RE = re.compile(r"(?:(%s):)?([0-9][0-9A-Za-z.+~]*)(?:-([0-9A-Za-z.+~]+))?"
 DIGITS = "0123456789"
 BAD = object()  # marks a request body that is not valid JSON
 PAD_ITEMS = 140  # run lists are padded to this length so that tuple order is run order
+PLAN_MAX_ADD = 6          # upgrades one set search may add to a deployment (RUN.md)
+PLAN_NODE_BUDGET = 20000  # search steps one plan may take (RUN.md)
 
 
 class ApiError(Exception):
@@ -319,6 +326,7 @@ class State:
         self.held = set()          # every token ever given out
         self.rel_text = {}         # package key -> {version key: text as released}
         self.rel_keys = {}         # package key -> sorted list of version keys
+        self.rel_reqs = {}         # package key -> {version key: (requires as written, parsed)}
         self.yanked = {}           # package key -> set of version keys
         self.advisories = {}       # id -> record
         self.adv_by_pk = {}        # package key -> [advisory ids]
@@ -415,105 +423,262 @@ def is_frozen(dep, day):
     return False
 
 
-def slot_of(pair, cand):
-    if pair["eco"] == "plain":
-        return ("unique", pair["dep"], pair["pk"])
-    return (pair["eco"], pair["pk"], cand)
+def slot_of(dep_id, pk, key):
+    """Slot identity of one upgrade: a plain upgrade takes a slot of its own; wren,
+    heron and crane upgrades to one version share a slot, on any deployments."""
+    eco = pk.split("/", 1)[0]
+    if eco == "plain":
+        return ("unique", dep_id, pk)
+    return (eco, pk, key)
+
+
+def in_range(key, lo, hi):
+    return (lo is None or key >= lo) and (hi is None or key < hi)
+
+
+def requirements_of(st, pk, key):
+    """Parsed requirements (package key, low bound, high bound) of one release."""
+    return st.rel_reqs.get(pk, {}).get(key, ([], ()))[1]
+
+
+def prep_requires(eco, pkg, value):
+    """Validates the optional `requires` list of a release. Returns the list as written
+    and its parsed form."""
+    if not isinstance(value, list) or len(value) > 10:
+        raise invalid("requires must hold 0 to 10 requirements")
+    shown = []
+    parsed = []
+    seen = set()
+    for item in value:
+        obj = v_obj(item, ["package", "range"])
+        name = v_pattern(obj["package"], NAME_RE, "package")
+        if name == pkg:
+            raise invalid("a release may not require its own package")
+        if name in seen:
+            raise invalid("a package may be required once per release")
+        seen.add(name)
+        text, (lo, hi) = v_range(eco, obj["range"])
+        shown.append({"package": name, "range": text})
+        parsed.append((eco + "/" + name, lo, hi))
+    return shown, tuple(parsed)
+
+
+def via_map(st, dep):
+    """For each package a deployment runs, the top-level packages (package names, in
+    order) from which it can be reached by following requirements between running packages."""
+    run = dep["packages"]
+    edges = {}
+    for pk in run:
+        reqs = requirements_of(st, pk, run[pk][1])
+        edges[pk] = sorted({q for q, _lo, _hi in reqs if q in run and q != pk})
+    incoming = {q for pk in edges for q in edges[pk]}
+    tops = sorted((pk for pk in run if pk not in incoming), key=lambda p: p.split("/", 1)[1])
+    via = {pk: [] for pk in run}
+    for top in tops:
+        seen = {top}
+        stack = [top]
+        while stack:
+            x = stack.pop()
+            for y in edges[x]:
+                if y not in seen:
+                    seen.add(y)
+                    stack.append(y)
+        for x in seen:
+            via[x].append(top.split("/", 1)[1])
+    for pk in via:
+        via[pk].sort()
+    return via
+
+
+class Planner:
+    """Builds one plan under rules 3 and 4 of section 1, as amended by stage 3.
+
+    Walk (section 14 as amended): for each open exposure in list order, add the oldest
+    released, unyanked version of its package that is newer than the running one, lies
+    outside the advisory's ranges, and that rule 3 allows; passed-over exposures continue
+    to the end of the list; after an addition, walk again.
+
+    When a walk adds nothing, the first exposure (in list order) that some set of upgrades
+    of its deployment, allowed by rule 3 together, would close gets the set with the
+    fewest upgrades. The set search is bounded by PLAN_MAX_ADD upgrades per set and by
+    PLAN_NODE_BUDGET search steps per plan (see RUN.md). When the bound is hit, the plan
+    keeps the upgrades it has.
+
+    Rule 3 for one deployment (room decision F4): after its upgrades are applied together,
+    (a) every requirement of an upgraded package holds, and (b) every requirement that any
+    package the deployment runs has on an upgraded package holds. A requirement holds when
+    the deployment runs the required package at a version inside its range (F2).
+    """
+
+    def __init__(self, st, day, slots):
+        self.st = st
+        self.day = day
+        self.slots = slots
+        self.budget = PLAN_NODE_BUDGET
+        self.exhausted = False
+        self.upgrades = {}     # deployment id -> {package key: version key}
+        self.order = []        # (deployment id, package key, version key), in order added
+        self.slots_used = set()
+        self._cands = {}
+
+    def newer(self, pk, key):
+        """Released, unyanked versions of pk newer than key, oldest first."""
+        if pk not in self._cands:
+            dead = self.st.yanked.get(pk, set())
+            self._cands[pk] = [k for k in self.st.rel_keys.get(pk, []) if k not in dead]
+        keys = self._cands[pk]
+        return keys[bisect.bisect_right(keys, key):]
+
+    def running(self, dep_id, pk):
+        return self.st.deployments[dep_id]["packages"][pk][1]
+
+    def violation(self, dep_id, upg):
+        """The first requirement that breaks rule 3 for upgrades upg of one deployment,
+        or None."""
+        run = self.st.deployments[dep_id]["packages"]
+
+        def now(pk):
+            return upg[pk] if pk in upg else run[pk][1]
+
+        for pk in sorted(upg):
+            for q, lo, hi in requirements_of(self.st, pk, upg[pk]):
+                if q not in run or not in_range(now(q), lo, hi):
+                    return ("a", pk, q, lo, hi)
+        for pk in sorted(run):
+            for q, lo, hi in requirements_of(self.st, pk, now(pk)):
+                if q in upg and not in_range(upg[q], lo, hi):
+                    return ("b", pk, q, lo, hi)
+        return None
+
+    def fixes(self, dep_id, upg, viol):
+        """Upgrades that could repair a violation. A repair must add an upgrade, since
+        every upgrade is one version per package."""
+        run = self.st.deployments[dep_id]["packages"]
+        kind, pk, q, lo, hi = viol
+        if kind == "a":
+            if q not in run or q in upg:
+                return []
+            return [(q, v) for v in self.newer(q, run[q][1]) if in_range(v, lo, hi)]
+        if pk in upg:
+            return []
+        return [(pk, v) for v in self.newer(pk, run[pk][1])]
+
+    def fits(self, dep_id, adds):
+        ids = set(self.slots_used)
+        for pk, key in adds:
+            ids.add(slot_of(dep_id, pk, key))
+        return len(ids) <= self.slots
+
+    def search(self, dep_id, upg, adds, remaining):
+        self.budget -= 1
+        if self.budget <= 0:
+            self.exhausted = True
+            return None
+        viol = self.violation(dep_id, upg)
+        if viol is None:
+            return adds
+        if remaining == 0:
+            return None
+        for pk, key in self.fixes(dep_id, upg, viol):
+            more = adds + [(pk, key)]
+            if not self.fits(dep_id, more):
+                continue
+            nxt = dict(upg)
+            nxt[pk] = key
+            found = self.search(dep_id, nxt, more, remaining - 1)
+            if found is not None or self.exhausted:
+                return found
+        return None
+
+    def close_set(self, dep_id, rec):
+        """The fewest-upgrade set of upgrades of one deployment, allowed by rule 3 together
+        with the plan, that closes the exposure rec on that deployment, or None."""
+        upg = self.upgrades.get(dep_id, {})
+        pk = rec["pk"]
+        here = self.running(dep_id, pk)
+        for size in range(1, PLAN_MAX_ADD + 1):
+            for key in self.newer(pk, here):
+                if inside(rec, key) or not self.fits(dep_id, [(pk, key)]):
+                    continue
+                nxt = dict(upg)
+                nxt[pk] = key
+                found = self.search(dep_id, nxt, [(pk, key)], size - 1)
+                if found is not None or self.exhausted:
+                    return found
+        return None
+
+    def add(self, dep_id, adds):
+        upg = self.upgrades.setdefault(dep_id, {})
+        for pk, key in adds:
+            upg[pk] = key
+            self.order.append((dep_id, pk, key))
+            self.slots_used.add(slot_of(dep_id, pk, key))
+
+    def walk_once(self, todo):
+        for dep_id, rec in todo:
+            pk = rec["pk"]
+            upg = self.upgrades.get(dep_id, {})
+            if pk in upg:
+                continue
+            here = self.running(dep_id, pk)
+            for key in self.newer(pk, here):
+                if inside(rec, key):
+                    continue
+                nxt = dict(upg)
+                nxt[pk] = key
+                if self.fits(dep_id, [(pk, key)]) and self.violation(dep_id, nxt) is None:
+                    self.add(dep_id, [(pk, key)])
+                    return True
+        return False
+
+    def close_once(self, todo):
+        for dep_id, rec in todo:
+            if rec["pk"] in self.upgrades.get(dep_id, {}):
+                continue
+            found = self.close_set(dep_id, rec)
+            if found:
+                self.add(dep_id, found)
+                return True
+            if self.exhausted:
+                return False
+        return False
+
+    def run(self):
+        ranked = []
+        for dep_id in sorted(self.st.deployments):
+            dep = self.st.deployments[dep_id]
+            if (self.day % 7) not in dep["windows"] or is_frozen(dep, self.day):
+                continue
+            for adv_id, exposure in self.st.exposures.get(dep_id, {}).items():
+                rec = self.st.advisories[adv_id]
+                ranked.append((-weight(dep, rec, exposure, self.day), dep_id, adv_id))
+        ranked.sort()
+        todo = [(dep_id, self.st.advisories[adv_id]) for _w, dep_id, adv_id in ranked]
+        while self.walk_once(todo) or self.close_once(todo):
+            pass
 
 
 def compute_plan(st, day, slots):
-    cand_cache = {}
-
-    def candidates(pk):
-        if pk not in cand_cache:
-            dead = st.yanked.get(pk, set())
-            cand_cache[pk] = [k for k in st.rel_keys.get(pk, []) if k not in dead]
-        return cand_cache[pk]
-
-    pairs = []
-    for dep_id in sorted(st.deployments):
-        dep = st.deployments[dep_id]
-        if (day % 7) not in dep["windows"] or is_frozen(dep, day):
-            continue
-        exps = st.exposures.get(dep_id)
-        if not exps:
-            continue
-        by_pk = {}
-        for adv_id, exposure in exps.items():
-            rec = st.advisories[adv_id]
-            by_pk.setdefault(rec["pk"], []).append((rec, exposure))
-        for pk in sorted(by_pk):
-            cands = candidates(pk)
-            count = len(cands)
-            start = bisect.bisect_right(cands, dep["packages"][pk][1])
-            group = by_pk[pk]
-            spans = []
-            cand_set = set()
-            if start < count:
-                cand_set.add(start)
-            for rec, _exposure in group:
-                span = []
-                for lo_k, hi_k in rec["ranges"]:
-                    lo = 0 if lo_k is None else bisect.bisect_left(cands, lo_k)
-                    hi = count if hi_k is None else bisect.bisect_left(cands, hi_k)
-                    span.append((lo, hi))
-                    for edge in (lo, hi):
-                        if start < edge < count:
-                            cand_set.add(edge)
-                spans.append(span)
-            options = []
-            for cand in cand_set:
-                total = 0
-                closed = 0
-                for (rec, exposure), span in zip(group, spans):
-                    if any(lo <= cand < hi for lo, hi in span):
-                        continue
-                    total += weight(dep, rec, exposure, day)
-                    closed += 1
-                if closed:
-                    options.append((total, closed, cand))
-            if options:
-                eco = pk.split("/", 1)[0]
-                pairs.append({"dep": dep_id, "pk": pk, "eco": eco, "cands": cands,
-                              "options": options})
-
-    def best_of(options):
-        return max(options, key=lambda o: (o[0], o[1], -o[2]))
-
-    pairs.sort(key=lambda p: (-best_of(p["options"])[0], p["dep"], p["pk"]))
-    used = set()
-    count_slots = 0
+    planner = Planner(st, day, slots)
+    planner.run()
     out = []
-    for pair in pairs:
-        best = best_of(pair["options"])
-        best_slot = slot_of(pair, best[2])
-        if best_slot in used:
-            choice = best
-        elif count_slots < slots:
-            choice = best
-            used.add(best_slot)
-            count_slots += 1
-        else:
-            free = [o for o in pair["options"] if slot_of(pair, o[2]) in used]
-            if not free:
-                continue
-            choice = best_of(free)
-        eco, pkg = pkg_of(pair["pk"])
-        text = st.rel_text[pair["pk"]][pair["cands"][choice[2]]]
-        out.append({"deployment_id": pair["dep"], "ecosystem": eco, "package": pkg,
-                    "version": text})
+    for dep_id, pk, key in planner.order:
+        eco, pkg = pkg_of(pk)
+        out.append({"deployment_id": dep_id, "ecosystem": eco, "package": pkg,
+                    "version": st.rel_text[pk][key]})
     return out
 
 
 # ---------------------------------------------------------------- mutations
 
 def prep_release(st, ident, params, body):
-    obj = v_obj(body, ["package", "version", "day"], ["ecosystem"])
+    obj = v_obj(body, ["package", "version", "day"], ["ecosystem", "requires"])
     eco = v_eco(obj)
     pkg = v_pattern(obj["package"], NAME_RE, "package")
     text, key = v_version(eco, obj["version"])
+    shown, parsed = prep_requires(eco, pkg, obj.get("requires", []))
     return {"day": v_day(obj["day"]), "eco": eco, "pkg": pkg, "pk": eco + "/" + pkg,
-            "text": text, "key": key}
+            "text": text, "key": key, "requires": shown, "parsed": parsed}
 
 
 def exec_release(st, ident, a):
@@ -521,8 +686,10 @@ def exec_release(st, ident, a):
         raise ApiError(409, "already_released")
     st.rel_text.setdefault(a["pk"], {})[a["key"]] = a["text"]
     bisect.insort(st.rel_keys.setdefault(a["pk"], []), a["key"])
+    st.rel_reqs.setdefault(a["pk"], {})[a["key"]] = (a["requires"], a["parsed"])
     return 201, {"release": {"ecosystem": a["eco"], "package": a["pkg"],
-                             "version": a["text"], "day": a["day"]}}
+                             "version": a["text"], "day": a["day"],
+                             "requires": a["requires"]}}
 
 
 def prep_advisory(st, ident, params, body):
@@ -773,6 +940,10 @@ class Service:
         self.st = State()
         self.journal = []
         self.fh = None
+        self.floor = None         # earliest as_of after a stage-1 or stage-2 import
+        self._hist = None         # replayed state for as_of reads, and its position
+        self._hist_pos = 0
+        self._hist_day = 0
         if os.path.exists(self.path):
             with open(self.path, "rb") as f:
                 data = f.read()
@@ -872,20 +1043,73 @@ class Service:
         return status, resp, entry
 
     # -- reads ---------------------------------------------------------
+    def _as_of(self, query):
+        """The as_of day of a read, or None when the query has none (F6, F7)."""
+        values = query.get("as_of")
+        if not values:
+            return None
+        if len(values) > 1 or not re.fullmatch(r"[0-9]{1,9}", values[0]):
+            raise invalid("as_of must be a day")
+        day = int(values[0])
+        if day > self.st.highest or (self.floor is not None and day < self.floor):
+            raise invalid("as_of is outside the recorded days")
+        return day
+
+    def _view(self, as_of):
+        """(state, day) to read: the live state, or the state at the end of as_of."""
+        if as_of is None:
+            return self.st, self.st.highest
+        return self.state_at(as_of), as_of
+
+    def state_at(self, as_of):
+        """The state after every accepted request whose day is at most as_of (F7, F8).
+        Plans and tokens do not change what is read, so they are not replayed. The
+        replayed prefix is kept, so reads at rising days cost only the new requests."""
+        if self._hist is None or as_of < self._hist_day:
+            self._hist = State()
+            self._hist_pos = 0
+        st = self._hist
+        pos = self._hist_pos
+        while pos < len(self.journal):
+            entry = self.journal[pos]
+            if entry["s"] // 100 != 2:
+                pos += 1
+                continue
+            if entry["p"] == "/_test/reset":
+                st = build_reset(entry["b"])
+                self._hist = st
+                pos += 1
+                continue
+            if entry["b"]["day"] > as_of:
+                break
+            name, params = route(entry["m"], entry["p"])
+            if name in HIST_KINDS:
+                spec = MUTATIONS[name]
+                try:
+                    a = spec["prep"](st, entry["c"], params, entry["b"])
+                    spec["exec"](st, entry["c"], a)
+                except ApiError:
+                    pass
+            pos += 1
+        self._hist_pos = pos
+        self._hist_day = as_of
+        return st
+
     def _read(self, ident, name, params, query):
         kind = kind_of(ident)
         team = ident[5:] if kind == "team" else None
-        st = self.st
         if name == "advisory_get":
             if kind != "ops":
                 raise ApiError(403, "forbidden")
-            rec = st.advisories.get(params["id"])
+            rec = self.st.advisories.get(params["id"])
             if rec is None:
                 raise ApiError(404, "not_found", "no such advisory")
             return 200, {"advisory": adv_repr(params["id"], rec)}
         if name == "deployment_get":
             if kind not in ("team", "ops"):
                 raise ApiError(403, "forbidden")
+            as_of = self._as_of(query)
+            st, _day = self._view(as_of)
             dep = st.deployments.get(params["id"])
             if dep is None or (team is not None and dep["team"] != team):
                 raise ApiError(404, "not_found", "no such deployment")
@@ -893,16 +1117,16 @@ class Service:
         if name == "summary":
             if kind != "ops":
                 raise ApiError(403, "forbidden")
-            return 200, self._summary()
+            as_of = self._as_of(query)
+            st, day = self._view(as_of)
+            return 200, self._summary(st, day)
         if name == "exposures":
             if kind not in ("team", "ops"):
                 raise ApiError(403, "forbidden")
             return 200, self._exposures(team, query)
         raise ApiError(404, "not_found", "no such route")
 
-    def _summary(self):
-        st = self.st
-        day = st.highest
+    def _summary(self, st, day):
         open_count = overdue = exploited = risk = 0
         for dep_id, exps in st.exposures.items():
             dep = st.deployments[dep_id]
@@ -911,14 +1135,13 @@ class Service:
                 open_count += 1
                 if day > exposure["fix_by"]:
                     overdue += 1
-                if rec["exploited_day"] is not None:
+                if rec["exploited_day"] is not None and rec["exploited_day"] <= day:
                     exploited += 1
                 risk += weight(dep, rec, exposure, day)
         return {"day": day, "open_exposures": open_count, "overdue": overdue,
                 "exploited_open": exploited, "risk": risk}
 
     def _exposures(self, team, query):
-        st = self.st
 
         def single(name):
             values = query.get(name)
@@ -929,10 +1152,6 @@ class Service:
             return values[0]
 
         dep_filter = single("deployment_id")
-        if dep_filter is not None:
-            dep = st.deployments.get(dep_filter)
-            if dep is None or (team is not None and dep["team"] != team):
-                raise ApiError(404, "not_found", "no such deployment")
         limit_text = single("limit")
         if limit_text is None:
             limit = 100
@@ -950,9 +1169,15 @@ class Service:
                     or not ID_RE.fullmatch(match.group(2)):
                 raise invalid("after is malformed")
             after = (match.group(1), match.group(2))
+        as_of = self._as_of(query)
         eco_filter = single("ecosystem")
         if eco_filter is not None and eco_filter not in ECOS:
             raise invalid("ecosystem must be plain, wren, heron or crane")
+        st, day = self._view(as_of)
+        if dep_filter is not None:
+            dep = st.deployments.get(dep_filter)
+            if dep is None or (team is not None and dep["team"] != team):
+                raise ApiError(404, "not_found", "no such deployment")
         keys = []
         for dep_id in sorted(st.exposures):
             if dep_filter is not None and dep_id != dep_filter:
@@ -966,11 +1191,14 @@ class Service:
         if after is not None:
             keys = [k for k in keys if k > after]
         page = keys[:limit]
+        vias = {}
         rows = []
         for dep_id, adv_id in page:
             dep = st.deployments[dep_id]
             rec = st.advisories[adv_id]
             exposure = st.exposures[dep_id][adv_id]
+            if dep_id not in vias:
+                vias[dep_id] = via_map(st, dep)
             rows.append({
                 "deployment_id": dep_id,
                 "advisory_id": adv_id,
@@ -979,8 +1207,9 @@ class Service:
                 "version": dep["packages"][rec["pk"]][0],
                 "opened_day": exposure["opened_day"],
                 "fix_by": exposure["fix_by"],
-                "exploited": rec["exploited_day"] is not None,
-                "overdue": st.highest > exposure["fix_by"],
+                "exploited": rec["exploited_day"] is not None and rec["exploited_day"] <= day,
+                "overdue": day > exposure["fix_by"],
+                "via": list(vias[dep_id][rec["pk"]]),
             })
         return {"exposures": rows, "has_more": len(keys) > limit}
 
@@ -993,6 +1222,8 @@ class Service:
         with self.lock:
             self.st = state
             self.journal = [entry]
+            self.floor = None
+            self._hist = None
             self._rewrite(self.journal)
         return 204, None
 
@@ -1000,12 +1231,12 @@ class Service:
         with self.lock:
             entries = list(self.journal)
         mac = hmac.new(EXPORT_KEY, canon(entries).encode("utf-8"), hashlib.sha256).hexdigest()
-        return 200, {"format": FORMAT_V2, "entries": entries, "mac": mac}
+        return 200, {"format": FORMAT_V3, "entries": entries, "mac": mac}
 
     def _import(self, raw):
         doc = v_obj(parse_body(raw), ["format", "entries", "mac"])
         fmt, entries, mac = doc["format"], doc["entries"], doc["mac"]
-        if fmt not in (FORMAT_V1, FORMAT_V2) or not isinstance(entries, list) \
+        if fmt not in (FORMAT_V1, FORMAT_V2, FORMAT_V3) or not isinstance(entries, list) \
                 or not entries or not isinstance(mac, str):
             raise invalid("not a document produced by this service")
         expected = hmac.new(EXPORT_KEY, canon(entries).encode("utf-8"), hashlib.sha256).hexdigest()
@@ -1018,9 +1249,16 @@ class Service:
                 raise invalid("malformed journal entry")
             keys = set(entry)
             if fmt == FORMAT_V1:
+                # Stage-1 entries carry no requires and replay leniently (F9).
                 if keys != base:
                     raise invalid("malformed journal entry")
                 prepared.append(dict(entry, v=1))
+            elif fmt == FORMAT_V2:
+                # Stage-2 responses came from the stage-2 plan, so they are kept as recorded.
+                if keys == base or (keys == base | {"v"} and entry["v"] == 1):
+                    prepared.append(dict(entry, v=1))
+                else:
+                    raise invalid("malformed journal entry")
             else:
                 if keys == base:
                     prepared.append(dict(entry))
@@ -1031,7 +1269,7 @@ class Service:
         if prepared[0]["p"] != "/_test/reset" or prepared[0]["m"] != "POST":
             raise invalid("document must begin with a reset")
         with self.lock:
-            saved = (self.st, self.journal)
+            saved = (self.st, self.journal, self.floor)
             self.st = State()
             self.journal = []
             try:
@@ -1039,8 +1277,11 @@ class Service:
                     self._apply_entry(entry)
                     self.journal.append(entry)
             except Exception:
-                self.st, self.journal = saved
+                self.st, self.journal, self.floor = saved
                 raise invalid("document does not replay")
+            # A stage-1 or stage-2 document leaves earlier days unreadable (F9).
+            self.floor = None if fmt == FORMAT_V3 else self.st.highest
+            self._hist = None
             self._rewrite(self.journal)
         return 204, None
 
@@ -1465,7 +1706,7 @@ def main():
     port = int(os.environ.get("PORT", "8080"))
     SERVICE = Service(os.environ.get("DATA_DIR", "/data"))
     server = Server(("0.0.0.0", port), Handler)
-    print("exposure stage 2 listening on port %d" % port, flush=True)
+    print("exposure stage 3 listening on port %d" % port, flush=True)
     server.serve_forever()
 
 
