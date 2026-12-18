@@ -409,10 +409,12 @@ def test_S4_9_a_late_scan_changes_only_until_the_later_scan():
     ok(scan("d1", 8, libz="1.1.0"))
     ok(scan("d1", 6, libz="1.0.0"))                  # late: exposed from 6 until 8
     assert [e["deployment_id"] for e in exposures({"as_of": 7})] == ["d1", "d3"]
-    assert [e["deployment_id"] for e in exposures({"as_of": 9})] == ["d3"]
+    assert [e["deployment_id"] for e in exposures({"as_of": 8})] == ["d3"]
+    # as_of above the highest accepted day (8) is 422 (stage 3)
+    err(get(OPS, "/exposures", params={"as_of": 9}), 422, "validation_failed")
     d1 = ok(get(OPS, "/deployments/d1"))["deployment"]
     assert d1["last_scan_day"] == 8
-    assert d1["packages"] == [{"package": "libz", "version": "1.1.0"}]
+    assert d1["packages"] == [{"ecosystem": "plain", "package": "libz", "version": "1.1.0"}]
 
 
 def test_S4_9_late_scan_does_not_lower_the_day_a_later_request_must_meet():
@@ -595,7 +597,7 @@ def test_S4_13_an_upgrade_not_carried_out_leaves_the_deployment_as_it_was():
     # nobody carries it out: the scanner reports the old version again
     ok(scan("d1", 3, libz="1.0.0"))
     d1 = ok(get(OPS, "/deployments/d1"))["deployment"]
-    assert d1["packages"] == [{"package": "libz", "version": "1.0.0"}]
+    assert d1["packages"] == [{"ecosystem": "plain", "package": "libz", "version": "1.0.0"}]
     assert set(d1) == {"deployment_id", "team_id", "criticality", "windows", "packages",
                        "last_scan_day"}
     assert any(e["deployment_id"] == "d1" for e in exposures())
