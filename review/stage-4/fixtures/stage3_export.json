@@ -1,0 +1,284 @@
+{
+ "entries": [
+  {
+   "b": {
+    "deployments": [
+     {
+      "criticality": 3,
+      "deployment_id": "d1",
+      "team_id": "t1",
+      "windows": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6
+      ]
+     },
+     {
+      "criticality": 5,
+      "deployment_id": "d2",
+      "team_id": "t2",
+      "windows": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6
+      ]
+     },
+     {
+      "criticality": 1,
+      "deployment_id": "d3",
+      "team_id": "t1",
+      "windows": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6
+      ]
+     }
+    ],
+    "feed_token": "feed-token",
+    "ops_token": "ops-token",
+    "scanner_token": "scanner-token",
+    "teams": [
+     {
+      "team_id": "t1",
+      "token": "team-token-t1"
+     },
+     {
+      "team_id": "t2",
+      "token": "team-token-t2"
+     }
+    ]
+   },
+   "c": null,
+   "k": null,
+   "m": "POST",
+   "p": "/_test/reset",
+   "r": null,
+   "s": 204
+  },
+  {
+   "b": {
+    "day": 0,
+    "package": "libz",
+    "version": "1.0.0"
+   },
+   "c": "role:feed",
+   "k": "b5c54995-5d7f-4fa9-b438-5d7e169fa0a2",
+   "m": "POST",
+   "p": "/releases",
+   "r": {
+    "release": {
+     "day": 0,
+     "ecosystem": "plain",
+     "package": "libz",
+     "requires": [],
+     "version": "1.0.0"
+    }
+   },
+   "s": 201
+  },
+  {
+   "b": {
+    "day": 0,
+    "package": "libz",
+    "version": "1.1.0"
+   },
+   "c": "role:feed",
+   "k": "c04a0914-271b-4e16-83b0-3f8477f51205",
+   "m": "POST",
+   "p": "/releases",
+   "r": {
+    "release": {
+     "day": 0,
+     "ecosystem": "plain",
+     "package": "libz",
+     "requires": [],
+     "version": "1.1.0"
+    }
+   },
+   "s": 201
+  },
+  {
+   "b": {
+    "advisory_id": "A1",
+    "day": 0,
+    "likelihood": 120,
+    "package": "libz",
+    "ranges": [
+     {
+      "fixed": "1.1.0",
+      "introduced": null
+     }
+    ],
+    "severity": 75
+   },
+   "c": "role:feed",
+   "k": "8bade6e4-02f7-4831-aa36-e964b7f49d94",
+   "m": "POST",
+   "p": "/advisories",
+   "r": {
+    "advisory": {
+     "advisory_id": "A1",
+     "ecosystem": "plain",
+     "exploited_day": null,
+     "likelihood": 120,
+     "package": "libz",
+     "published_day": 0,
+     "ranges": [
+      {
+       "fixed": "1.1.0",
+       "introduced": null
+      }
+     ],
+     "severity": 75
+    }
+   },
+   "s": 201
+  },
+  {
+   "b": {
+    "day": 0,
+    "packages": [
+     {
+      "package": "libz",
+      "version": "1.0.0"
+     }
+    ]
+   },
+   "c": "role:scanner",
+   "k": "3055e77f-95e9-49f4-a9c3-5cff6379b15e",
+   "m": "POST",
+   "p": "/deployments/d3/scans",
+   "r": {
+    "deployment": {
+     "criticality": 1,
+     "deployment_id": "d3",
+     "last_scan_day": 0,
+     "packages": [
+      {
+       "ecosystem": "plain",
+       "package": "libz",
+       "version": "1.0.0"
+      }
+     ],
+     "team_id": "t1",
+     "windows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
+     ]
+    }
+   },
+   "s": 200
+  },
+  {
+   "b": {
+    "day": 4,
+    "packages": [
+     {
+      "package": "libz",
+      "version": "1.0.0"
+     }
+    ]
+   },
+   "c": "role:scanner",
+   "k": "41ed17f8-ccce-4926-83e6-6636b8bd7fce",
+   "m": "POST",
+   "p": "/deployments/d1/scans",
+   "r": {
+    "deployment": {
+     "criticality": 3,
+     "deployment_id": "d1",
+     "last_scan_day": 4,
+     "packages": [
+      {
+       "ecosystem": "plain",
+       "package": "libz",
+       "version": "1.0.0"
+      }
+     ],
+     "team_id": "t1",
+     "windows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
+     ]
+    }
+   },
+   "s": 200
+  },
+  {
+   "b": {
+    "day": 6,
+    "package": "libq",
+    "version": "1.0.0"
+   },
+   "c": "role:feed",
+   "k": "4ea11ee5-9238-457a-9b87-75ab3e7c8a94",
+   "m": "POST",
+   "p": "/releases",
+   "r": {
+    "release": {
+     "day": 6,
+     "ecosystem": "plain",
+     "package": "libq",
+     "requires": [],
+     "version": "1.0.0"
+    }
+   },
+   "s": 201
+  },
+  {
+   "b": {
+    "day": 7,
+    "slots": 2
+   },
+   "c": "role:ops",
+   "k": "bf0b0ebb-2937-440b-887c-5204ec4b842a",
+   "m": "POST",
+   "p": "/plans",
+   "r": {
+    "plan": {
+     "day": 7,
+     "slots": 2,
+     "upgrades": [
+      {
+       "deployment_id": "d1",
+       "ecosystem": "plain",
+       "package": "libz",
+       "version": "1.1.0"
+      },
+      {
+       "deployment_id": "d3",
+       "ecosystem": "plain",
+       "package": "libz",
+       "version": "1.1.0"
+      }
+     ]
+    }
+   },
+   "s": 201
+  }
+ ],
+ "format": "exposure-state-v3",
+ "mac": "a4cad0ccc6fe499c8a04877ad3ab632a982c340a050845035cc16f8571d11062"
+}
