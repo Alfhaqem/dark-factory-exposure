@@ -1,0 +1,15 @@
+{
+  "workspace": "/home/alfhaqem/Projects/Dark Factory Hackathon",
+  "sessions": 3,
+  "models": {
+    "claude-haiku-5-5": {
+      "input": 1118,
+      "cache_write": 1620401,
+      "cache_read": 104243847,
+      "output": 874844,
+      "first": "2026-12-18T13:10:23.653Z",
+      "last": "2026-12-18T17:47:53.370Z",
+      "sessions": 3
+    }
+  }
+}

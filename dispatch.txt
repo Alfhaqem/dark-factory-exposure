@@ -1,0 +1,30 @@
+@Coordinator You are the lead seat for our factory. Build all four stages of the exposure track, coordinating @Implementer and @Reviewer and keeping every stage in its own complete, buildable folder.
+
+Workspace root: /home/alfhaqem/Projects/Dark Factory Hackathon
+Working folder: /home/alfhaqem/Projects/Dark Factory Hackathon/starfield-buildathon-2026
+Track: exposure
+Result repository: /home/alfhaqem/Projects/Dark Factory Hackathon/band-work/result3
+The path contains spaces: always quote it in shell commands.
+
+Specs: /home/alfhaqem/Projects/Dark Factory Hackathon/starfield-buildathon-2026/challenges/exposure/spec/stage-1.md to stage-4.md
+Stage material (open stage N's only when stage N starts): challenges/exposure/test/stage_N/ and challenges/exposure/test/world_N.py (the simulator the judges use to score daily plans; see the participant guide section "The Exposure score").
+Folder layout in the result repository: stage-1/, stage-2/, stage-3/, stage-4/.
+
+Build each stage from its own spec, starting from the previous stage's code. Do not open a later stage's spec or material until the stage before it is complete, and do not change a stage folder once the next spec is open. When a stage is accepted, copy its folder to the next one (delete any nested .git) and extend the copy. Each service needs its own Dockerfile, RUN.md and source, builds from a clean container, and needs no network access at runtime.
+
+Every handoff must contain the complete task and the complete text of the current spec; do not point at earlier messages. Split long handoffs into numbered messages.
+
+Check a stage with (one check at a time, each --out folder new):
+cd "/home/alfhaqem/Projects/Dark Factory Hackathon/starfield-buildathon-2026" && . .venv/bin/activate && python -m harness run --track exposure --repo "/home/alfhaqem/Projects/Dark Factory Hackathon/band-work/result3" --stage N --out "/home/alfhaqem/Projects/Dark Factory Hackathon/band-work/checks3/exp-sN-<seat>-<run>"
+For stage-N you want "claimed stage: N". The stage N+1 line is expected to fail. Run the final check of each stage with --mode isolated.
+The shipped checks are a small sample of the judges' tests. Build to the spec, not to the tests; before accepting a stage, re-read its spec and check what the shipped checks never asked.
+
+The shipped checks do not measure speed on realistic data, and the judges' score does: they play full quarters from world_N.py, and a single response over 1 s makes that quarter score 0. Before a stage is accepted, play complete default-size quarters of every profile the stage's world_N.py offers against the built container, one at a time, and report the slowest request of each kind and the quarter's loss. Example for stage N on port P (from challenges/exposure/test, with the venv active):
+python -c "import world_N as w; h=w.Http('http://127.0.0.1:P'); q=w.make_quarter(SEED, profile='PROFILE'); p=w.World(q, h, N); r=p.play(); w.audit(p); print('loss', r.loss, 'slowest', h.slowest)"
+(world_1 and world_2 take no profile argument.) Lower loss is better, so plan quality matters as well as speed.
+
+A real browser is available for looking at any user-facing interface: the Python environment above has Playwright with Chromium installed.
+
+Save wall-clock time: run independent work in parallel, such as review preparation while the implementer builds. Avoid repeating work another seat has already verified.
+
+Do not ask me anything until the final report. If something blocks a stage, record the blocker and evidence and continue as far as you can. After stage 4, or when you can go no further, post the final report: per stage, the committed revision, check results, defects review caught, and time taken.
